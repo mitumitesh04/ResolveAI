@@ -7,10 +7,12 @@ VENDORS=[
  {"id":"V003","name":"Nimbus Cloud Services Pvt Ltd","gstin":"27AADCN9012P1Z3","state_code":"27","bank_account_last4":"3098","bank_ifsc":"ICIC0000456","approved":True},
  {"id":"V004","name":"Deccan Logistics","gstin":"36AAEFD3456Q1Z8","state_code":"36","bank_account_last4":"6634","bank_ifsc":"SBIN0020911","approved":True},
  {"id":"V005","name":"Cedar & Stone Office Systems","gstin":"29AABCC4821M1Z5","state_code":"29","bank_account_last4":"9123","bank_ifsc":"DEMO0000456","approved":True},
+ {"id":"V006","name":"Orbital Workspace Solutions","gstin":"29AABCO7712K1Z2","state_code":"29","bank_account_last4":"4321","bank_ifsc":"DEMO0000789","approved":True},
 ]
 
 PURCHASE_ORDERS = [
  {"po_number":"PO-CS-2026-0441","vendor_id":"V005","lines":[{"description":"Ergonomic office chair – CS-E200","qty":60,"unit_price":1500},{"description":"Dual-monitor desk mount – CS-DM10","qty":30,"unit_price":1000}],"prior_billing":[{"invoice_number":"CS-2026-1102","line_no":1,"qty_billed":10,"amount_billed":15000},{"invoice_number":"CS-2026-1102","line_no":2,"qty_billed":10,"amount_billed":10000}]},
+ {"po_number":"PO-MER-2026-0318","vendor_id":"V006","lines":[{"description":"Ergonomic office chair OS-200","qty":10,"unit_price":1000},{"description":"Dual-monitor desk mount DM-10","qty":10,"unit_price":1000}]},
 ]
 def samples():
  return [

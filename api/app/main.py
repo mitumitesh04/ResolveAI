@@ -64,6 +64,12 @@ def po_for_invoice(invoice):
     )
 
 
+def ledger_for_po(po_number: str) -> list[dict]:
+    with connect() as db:
+        rows = db.execute("SELECT invoice_id, line_no, qty_billed, amount_billed FROM po_ledger WHERE po_id = ? ORDER BY line_no, id", (po_number,)).fetchall()
+    return [{"invoice_number": row["invoice_id"], "line_no": row["line_no"], "qty": row["qty_billed"], "amount": row["amount_billed"]} for row in rows]
+
+
 def shaped_run(run_id: str) -> dict:
     run = dict(RUNS[run_id])
     sample = next((item for item in samples() if item["id"] == run.get("sample_id")), None)
@@ -94,8 +100,13 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     sample = next((item for item in samples() if item["id"] == sample_id), None)
     vendor = vendor_for(invoice)
     purchase_order = po_for(sample_id) if sample else po_for_invoice(invoice)
+    stored_ledger = ledger_for_po(purchase_order["po_number"]) if purchase_order else []
     prior = sample_id == "duplicate_scanned"
-    ledger_qty = 40000 if sample_id == "split_overrun" else (100 if prior else 0)
+    ledger_qty = sum(float(entry.get("qty", 0)) for entry in stored_ledger)
+    if sample_id == "split_overrun":
+        ledger_qty = 40000
+    elif prior:
+        ledger_qty = 100
     if sample_id == "uploaded":
         prior = any(
             item.get("status") == "completed"
@@ -103,7 +114,7 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
             and item.get("invoice", {}).get("invoice_number") == invoice.invoice_number
             for item in RUNS.values()
         )
-        ledger_qty = sum(
+        ledger_qty += sum(
             sum(float(line.get("qty", 0)) for line in item.get("invoice", {}).get("lines", []))
             for item in RUNS.values()
             if item.get("status") == "completed"
@@ -140,7 +151,7 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     else:
         emit(run_id, "investigate", "stage_started", {})
         conclusion = investigate(checks, invoice, purchase_order, ledger_qty, prior)
-        run["evidence"].append({"evidence_id": "EV-01", "source": "PO ledger", "data": {"po_number": purchase_order["po_number"], "billed_qty": ledger_qty, "ordered_qty": purchase_order["lines"][0]["qty"]}})
+        run["evidence"].append({"evidence_id": "EV-01", "source": "PO ledger", "data": {"po_number": purchase_order["po_number"], "billed_qty": ledger_qty, "ordered_qty": sum(line["qty"] for line in purchase_order["lines"])}})
         conclusion["evidence"] = [{"evidence_id": "EV-01", "field_path": "data.billed_qty", "value": ledger_qty}]
         emit(run_id, "investigate", "agent_step", {"kind": "tool_call", "tool": "get_po_ledger", "purpose": "Check prior billing against the purchase order."})
         emit(run_id, "investigate", "agent_step", {"kind": "tool_result", "tool": "get_po_ledger", "evidence_id": "EV-01", "summary": f"{purchase_order['po_number'] if purchase_order else 'No PO'}: {ledger_qty:,.0f} units already billed."})
@@ -152,7 +163,8 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     if conclusion:
         conclusion["root_cause"] = decision["root_cause"]
     action = {"title": action_title(decision, conclusion), "body": action_body(decision, invoice, conclusion)}
-    run.update({"po": purchase_order, "ledger": [{"invoice_number": "KP/26-27/0391", "qty": 20000}, {"invoice_number": "KP/26-27/0402", "qty": 20000}] if sample_id == "split_overrun" else [], "conclusion": conclusion, "decision": decision, "action": action, "status": "completed", "filename": filename})
+    displayed_ledger = [{"invoice_number": "KP/26-27/0391", "qty": 20000}, {"invoice_number": "KP/26-27/0402", "qty": 20000}] if sample_id == "split_overrun" else stored_ledger
+    run.update({"po": purchase_order, "ledger": displayed_ledger, "conclusion": conclusion, "decision": decision, "action": action, "status": "completed", "filename": filename})
     emit(run_id, "decide", "decision", decision)
     emit(run_id, "resolve", "action_generated", action)
     emit(run_id, "resolve", "run_completed", {"verdict": decision["verdict"]})

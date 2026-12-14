@@ -17,7 +17,11 @@ def decide(extraction, checks, conclusion, policy: Policy | None = None):
 
     def result(verdict, rule, root_cause):
         evidence_refs = ["EV-TAX-01"] if root_cause in ("TAX_INCLUSIVE_PRESENTATION", "GST_MISMATCH") else (["EV-01"] if root_cause == "CUMULATIVE_OVERBILLING" else [])
-        return {"verdict": verdict, "deciding_rule": rule, "root_cause": root_cause, "primary_reason": reasons[0] if reasons else "All evaluated checks passed.", "secondary_reasons": reasons[1:], "reasons": reasons, "evidence_refs": evidence_refs}
+        rule_check = {"R1_BANK_MISMATCH": "BANK_DETAILS", "R2_EXACT_DUPLICATE": "DUPLICATE_CHECK", "R4_INVALID_ARITHMETIC": "TOTAL_ARITHMETIC", "R5_VENDOR_NOT_APPROVED": "VENDOR_APPROVED", "R6_VENDOR_NOT_FOUND": "VENDOR_MATCH", "R7_EXTRACTION_INCOMPLETE": "EXTRACTION_CONFIDENCE", "R8_MISSING_PO": "PO_FOUND", "R9_CUMULATIVE_OVERRUN": "CUMULATIVE_PO", "R12_LINE_MISMATCH": "LINE_MATCH", "R13_GST_MISMATCH": "GST_CHECK"}.get(rule)
+        primary_check = by.get(rule_check) if rule_check else None
+        primary_reason = message(primary_check) if primary_check else (reasons[0] if reasons else "All evaluated checks passed.")
+        secondary_reasons = [reason for reason in reasons if reason != primary_reason]
+        return {"verdict": verdict, "deciding_rule": rule, "root_cause": root_cause, "primary_reason": primary_reason, "secondary_reasons": secondary_reasons, "reasons": reasons, "evidence_refs": evidence_refs}
 
     # Rule order is deliberate: the first matching rule is the only decision reason.
     if status("BANK_DETAILS") == "fail":
