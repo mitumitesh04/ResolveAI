@@ -1,6 +1,6 @@
 # ResolveAI
 
-ResolveAI is a personal-project application for investigating invoice exceptions. It combines deterministic invoice checks with an evidence-oriented investigation flow and produces a policy-driven next action for an accounts-payable reviewer.
+ResolveAI is a project application for investigating invoice exceptions. It combines deterministic invoice checks with an evidence-oriented investigation flow and produces a policy-driven next action for an accounts-payable reviewer.
 
 The core principle is simple: **code checks, the agent investigates, and policy decides**.
 
