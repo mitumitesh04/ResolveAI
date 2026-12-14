@@ -45,8 +45,7 @@ InvoiceIQ/
 │   ├── .env.example         # Backend configuration template
 │   └── requirements.txt
 ├── data/
-│   ├── invoices/            # Seeded sample PDFs
-│   └── generate_invoices.py
+│   └── invoices/            # Supplied sample PDFs
 ├── web/
 │   ├── app/                 # Next.js routes and pages
 │   ├── components/          # Shared UI components
@@ -186,11 +185,7 @@ npx tsc --noEmit
 npm run build
 ```
 
-The sample PDFs can be regenerated when needed:
-
-```powershell
-python data/generate_invoices.py
-```
+The sample PDFs are checked-in supplied assets. The application does not generate or replace them.
 
 ## Known limitations and future improvements
 
