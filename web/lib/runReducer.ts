@@ -1,0 +1,5 @@
+import { Event, Run, Stage } from './api';
+export const stages: Stage[] = ['ingest', 'extract', 'match', 'checks', 'investigate', 'decide', 'resolve'];
+export type RunState = { events: Event[]; run?: Run };
+export const reduceRun = (state: RunState, event: Event): RunState => ({ ...state, events: [...state.events.filter(x => x.seq !== event.seq), event].sort((a,b) => a.seq-b.seq) });
+export const stageStatus = (events: Event[], stage: Stage, running: boolean) => { const stageEvents = events.filter(e => e.stage === stage); if (stageEvents.some(e => e.type === 'run_failed')) return 'failed'; if (stageEvents.some(e => e.type === 'stage_completed' || e.type === 'run_completed' || e.type === 'investigation_skipped' || e.type === 'decision' || e.type === 'action_generated')) return 'done'; if (stageEvents.some(e => e.type === 'stage_started' || e.type === 'ingested' || e.type === 'check_result' || e.type === 'agent_step')) return running && !stageEvents.some(e => e.type === 'stage_completed') ? 'running' : 'done'; return 'waiting'; };

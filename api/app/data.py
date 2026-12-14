@@ -1,0 +1,27 @@
+from datetime import date
+from app.schemas import ExtractedInvoice, Line
+
+VENDORS=[
+ {"id":"V001","name":"Sharma Industrial Supplies","gstin":"29ABCPS1234K1Z5","state_code":"29","bank_account_last4":"4521","bank_ifsc":"HDFC0001234","approved":True},
+ {"id":"V002","name":"Kaveri Packaging Co.","gstin":"29AAGFK5678L1ZQ","state_code":"29","bank_account_last4":"7710","bank_ifsc":"CNRB0002210","approved":True},
+ {"id":"V003","name":"Nimbus Cloud Services Pvt Ltd","gstin":"27AADCN9012P1Z3","state_code":"27","bank_account_last4":"3098","bank_ifsc":"ICIC0000456","approved":True},
+ {"id":"V004","name":"Deccan Logistics","gstin":"36AAEFD3456Q1Z8","state_code":"36","bank_account_last4":"6634","bank_ifsc":"SBIN0020911","approved":True},
+ {"id":"V005","name":"Cedar & Stone Office Systems","gstin":"29AABCC4821M1Z5","state_code":"29","bank_account_last4":"9123","bank_ifsc":"DEMO0000456","approved":True},
+]
+
+PURCHASE_ORDERS = [
+ {"po_number":"PO-CS-2026-0441","vendor_id":"V005","lines":[{"description":"Ergonomic office chair – CS-E200","qty":60,"unit_price":1500},{"description":"Dual-monitor desk mount – CS-DM10","qty":30,"unit_price":1000}],"prior_billing":[{"invoice_number":"CS-2026-1102","line_no":1,"qty_billed":10,"amount_billed":15000},{"invoice_number":"CS-2026-1102","line_no":2,"qty_billed":10,"amount_billed":10000}]},
+]
+def samples():
+ return [
+  {"id":"happy","label":"Happy path","description":"Exact PO match for safety equipment.","invoice":ExtractedInvoice(vendor_name=VENDORS[0]["name"],vendor_gstin=VENDORS[0]["gstin"],invoice_number="SIS/26-27/0188",invoice_date=date(2026,12,1),po_reference="PO-2041",lines=[Line(description="Safety gloves",qty=200,unit_price=450,amount=90000),Line(description="Safety helmets",qty=50,unit_price=1200,amount=60000)],taxable_value=150000,cgst=13500,sgst=13500,total_tax=27000,tax_breakup_present=True,total=177000,bank_account_last4="4521",bank_ifsc="HDFC0001234")},
+  {"id":"split_overrun","label":"Split PO overrun","description":"Cumulative billing exceeds the PO by 12%.","invoice":ExtractedInvoice(vendor_name=VENDORS[1]["name"],vendor_gstin=VENDORS[1]["gstin"],invoice_number="KP/26-27/0455",invoice_date=date(2026,12,1),po_reference="PO-2050",lines=[Line(description="Corrugated boxes 5-ply",qty=16000,unit_price=10,amount=160000)],taxable_value=160000,cgst=14400,sgst=14400,total_tax=28800,tax_breakup_present=True,total=188800,bank_account_last4="7710",bank_ifsc="CNRB0002210")},
+  {"id":"duplicate_scanned","label":"Disguised duplicate","description":"A scanned invoice repeats a previously approved billing.","invoice":ExtractedInvoice(vendor_name=VENDORS[0]["name"],vendor_gstin=VENDORS[0]["gstin"],invoice_number="SIS/26-27/0171",invoice_date=date(2026,12,1),po_reference="PO-2033",lines=[Line(description="Safety boots",qty=100,unit_price=1800,amount=180000)],taxable_value=180000,cgst=16200,sgst=16200,total_tax=32400,tax_breakup_present=True,total=212400,bank_account_last4="4521",bank_ifsc="HDFC0001234")},
+  {"id":"tax_inclusive","label":"Tax-inclusive presentation","description":"Inclusive IGST is reconciled instead of rejected.","invoice":ExtractedInvoice(vendor_name=VENDORS[2]["name"],vendor_gstin=VENDORS[2]["gstin"],invoice_number="NCS/INV/7731",invoice_date=date(2026,12,1),po_reference="PO-2062",lines=[Line(description="Annual cloud hosting subscription (inclusive of IGST 18%)",qty=1,unit_price=118000,amount=118000)],taxable_value=118000,cgst=0,sgst=0,igst=0,total_tax=0,tax_breakup_present=False,tax_inclusive_flag=True,total=118000,bank_account_last4="3098",bank_ifsc="ICIC0000456")},
+ ]
+def po_for(sample_id):
+ if sample_id=="happy": return {"po_number":"PO-2041","lines":[{"description":"Safety gloves","qty":200,"unit_price":450},{"description":"Safety helmets","qty":50,"unit_price":1200}]}
+ if sample_id=="split_overrun": return {"po_number":"PO-2050","lines":[{"description":"Corrugated boxes 5-ply","qty":50000,"unit_price":10}]}
+ if sample_id=="duplicate_scanned": return {"po_number":"PO-2033","lines":[{"description":"Safety boots","qty":100,"unit_price":1800}]}
+ if sample_id=="tax_inclusive": return {"po_number":"PO-2062","lines":[{"description":"Annual cloud hosting subscription","qty":1,"unit_price":100000}]}
+ return {"po_number":"PO-2070","lines":[{"description":"Freight services","qty":1,"unit_price":50000}]}

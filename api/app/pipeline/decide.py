@@ -1,0 +1,51 @@
+"""Single deterministic policy engine for the final invoice verdict."""
+from app.schemas import Policy
+
+
+def decide(extraction, checks, conclusion, policy: Policy | None = None):
+    policy = policy or Policy()
+    by = {check["code"] if isinstance(check, dict) else check.code: check for check in checks}
+
+    def status(code):
+        check = by.get(code)
+        return check.get("status") if isinstance(check, dict) else (check.status if check else None)
+
+    def message(check):
+        return check.get("message") if isinstance(check, dict) else check.message
+
+    reasons = [message(check) for check in checks if (check.get("status") if isinstance(check, dict) else check.status) not in ("pass", "not_applicable", "not_evaluated")]
+
+    def result(verdict, rule, root_cause):
+        evidence_refs = ["EV-TAX-01"] if root_cause in ("TAX_INCLUSIVE_PRESENTATION", "GST_MISMATCH") else (["EV-01"] if root_cause == "CUMULATIVE_OVERBILLING" else [])
+        return {"verdict": verdict, "deciding_rule": rule, "root_cause": root_cause, "primary_reason": reasons[0] if reasons else "All evaluated checks passed.", "secondary_reasons": reasons[1:], "reasons": reasons, "evidence_refs": evidence_refs}
+
+    # Rule order is deliberate: the first matching rule is the only decision reason.
+    if status("BANK_DETAILS") == "fail":
+        return result("HOLD", "R1_BANK_MISMATCH", "BANK_DETAILS_MISMATCH")
+    if status("DUPLICATE_CHECK") == "fail":
+        return result("REJECT", "R2_EXACT_DUPLICATE", "DUPLICATE_INVOICE")
+    if conclusion and conclusion.get("root_cause") == "DUPLICATE_RESUBMISSION" and conclusion.get("validated") and conclusion.get("confidence", 0) >= .8:
+        return result("REJECT", "R3_CONFIRMED_DUPLICATE", "DUPLICATE_INVOICE")
+    if status("TOTAL_ARITHMETIC") == "fail":
+        return result("HOLD", "R4_INVALID_ARITHMETIC", "INVALID_ARITHMETIC")
+    if status("VENDOR_APPROVED") == "fail":
+        return result("REJECT", "R5_VENDOR_NOT_APPROVED", "VENDOR_NOT_APPROVED")
+    if status("VENDOR_MATCH") == "fail":
+        return result("HOLD", "R6_VENDOR_NOT_FOUND", "VENDOR_NOT_FOUND")
+    if status("EXTRACTION_CONFIDENCE") == "fail":
+        return result("HOLD", "R7_EXTRACTION_INCOMPLETE", "EXTRACTION_INCOMPLETE")
+    if status("PO_FOUND") == "fail":
+        return result("HOLD", "R8_MISSING_PO", "PO_MISSING")
+    if status("CUMULATIVE_PO") == "fail":
+        return result("HOLD", "R9_CUMULATIVE_OVERRUN", "CUMULATIVE_OVERBILLING")
+    if all((check.get("status") if isinstance(check, dict) else check.status) in ("pass", "not_applicable", "not_evaluated") for check in checks):
+        return result("APPROVE", "R10_ALL_PASS", "ALL_CHECKS_PASSED")
+    if conclusion and conclusion.get("root_cause") == "TAX_INCLUSIVE_PRESENTATION" and conclusion.get("validated") and conclusion.get("confidence", 0) >= .8 and policy.accept_tax_inclusive_reconciliation:
+        return result("APPROVE_WITH_NOTE", "R11_TAX_PRESENTATION", "TAX_INCLUSIVE_PRESENTATION")
+    if status("LINE_MATCH") == "fail":
+        return result("HOLD", "R12_LINE_MISMATCH", "LINE_MISMATCH")
+    if status("GST_CHECK") == "fail":
+        return result("HOLD", "R13_GST_MISMATCH", "GST_MISMATCH")
+    if status("LINE_MATCH") == "needs_review" and not extraction.get("tax_inclusive_flag") and all((check.get("status") if isinstance(check, dict) else check.status) in ("pass", "needs_review", "not_applicable", "not_evaluated") for check in checks if (check.get("code") if isinstance(check, dict) else check.code) != "LINE_MATCH"):
+        return result("APPROVE_WITH_NOTE", "R14_PRICE_WITHIN_TOLERANCE", "PRICE_WITHIN_TOLERANCE")
+    return result("HOLD", "R15_NEEDS_REVIEW", "NEEDS_REVIEW")

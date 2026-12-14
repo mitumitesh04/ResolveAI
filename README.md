@@ -1,0 +1,206 @@
+# ResolveAI
+
+ResolveAI is a personal-project demo for investigating invoice exceptions. It combines deterministic invoice checks with an evidence-oriented investigation flow and produces a policy-driven next action for an accounts-payable reviewer.
+
+The core principle is simple: **code checks, the agent investigates, and policy decides**.
+
+## Key features
+
+- Upload PDF invoices and preserve the original file for retry and review.
+- Extract invoice, vendor, PO, line-item, GST and bank fields with Gemini.
+- Fall back to Groq, then an exact-file local cache when extraction providers are unavailable.
+- Run deterministic checks for vendor, PO, line matching, arithmetic, GST, duplicates, cumulative billing and bank details.
+- Use explicit validation states: pass, fail, needs review, not evaluated and not applicable.
+- Show evidence, investigation events, final decision and recommended action.
+- Include four seeded demo scenarios and sample invoice PDFs.
+- Provide run history, replayable event streams, dashboard summaries and sample-only counterfactual previews.
+- Reset the SQLite demo data whenever the API process starts.
+
+## Architecture and workflow
+
+```mermaid
+flowchart LR
+  U[PDF upload or demo sample] --> API[FastAPI API]
+  API --> S[SQLite seed and file storage]
+  API --> E[Gemini extraction]
+  E --> G[Groq fallback]
+  G --> C[Exact-file cache fallback]
+  E --> V[Structured invoice]
+  V --> R[Deterministic validation rules]
+  R --> I[Evidence-backed investigation]
+  I --> D[Central decision policy]
+  D --> A[Recommended AP action]
+  API --> UI[Next.js web app]
+```
+
+For an uploaded invoice, the API stores the PDF under `api/uploads/`, extracts the invoice, maps the extracted PO reference to SQLite, runs the validation pipeline, emits events, and stores the completed run. The frontend consumes the run and its server-sent event stream.
+
+## Repository structure
+
+```text
+InvoiceIQ/
+├── api/
+│   ├── app/                 # FastAPI application, extraction and pipeline
+│   ├── tests/               # Offline regression and policy tests
+│   ├── .env.example         # Backend configuration template
+│   └── requirements.txt
+├── data/
+│   ├── invoices/            # Seeded demo PDFs
+│   └── generate_invoices.py
+├── web/
+│   ├── app/                 # Next.js routes and pages
+│   ├── components/          # Shared UI components
+│   ├── lib/                 # API client, fixtures and run helpers
+│   └── .env.example         # Frontend configuration template
+├── ASSUMPTIONS.md
+└── README.md
+```
+
+Runtime-only files such as the SQLite database, uploaded PDFs, provider cache, environment files, Python caches and Next.js build output are intentionally excluded from Git.
+
+## Tech stack
+
+- Backend: Python, FastAPI, Pydantic, SQLite, Uvicorn
+- Extraction: Gemini primary, Groq fallback, local exact-file cache
+- PDF handling: PyMuPDF at runtime, ReportLab for generated fallback PDFs
+- Frontend: Next.js 14, React 18, TypeScript, Lucide icons
+- Tests: pytest, with no network calls required
+
+## Screenshots
+
+No screenshot files are currently stored in the repository. The running application includes the home page, live run view, invoice/PDF panel, evidence view, runs list and dashboard.
+
+## Installation and setup
+
+### Prerequisites
+
+- Python 3.10 or newer
+- Node.js 18 or newer and npm
+- Optional Gemini and Groq API keys for live extraction
+
+### Backend
+
+```powershell
+cd api
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Edit `api/.env` and add provider keys if live extraction is required. Never commit that file.
+
+### Frontend
+
+```powershell
+cd web
+npm install
+Copy-Item .env.example .env.local
+```
+
+The default frontend configuration points to `http://127.0.0.1:8000`.
+
+## Environment variables
+
+The repository contains safe templates only:
+
+- [`api/.env.example`](api/.env.example)
+- [`web/.env.example`](web/.env.example)
+
+Backend variables:
+
+| Variable | Purpose |
+|---|---|
+| `GEMINI_API_KEY` | Gemini extraction key; leave blank to disable Gemini |
+| `GEMINI_MODEL` | Gemini model name |
+| `GROQ_API_KEY` | Optional Groq extraction fallback key |
+| `GROQ_MODEL` | Groq model name |
+| `AGENT_MODE` | Agent mode, normally `fallback` for this demo |
+| `EXTRACTION_PROMPT_VERSION` | Extraction prompt version marker |
+| `FRONTEND_ORIGIN` | Allowed frontend origin for CORS |
+
+Frontend variables:
+
+| Variable | Purpose |
+|---|---|
+| `NEXT_PUBLIC_API_URL` | Base URL of the FastAPI service |
+
+## Running the application
+
+Open two PowerShell windows.
+
+Backend:
+
+```powershell
+cd api
+.\.venv\Scripts\Activate.ps1
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Frontend:
+
+```powershell
+cd web
+npm run dev -- -H 127.0.0.1 -p 3001
+```
+
+Open <http://127.0.0.1:3001>. Restarting the backend reseeds the clean SQLite demo database. If a port is already in use, stop the existing process or choose another port and update the matching environment variable.
+
+## API documentation
+
+Interactive FastAPI documentation is available at <http://127.0.0.1:8000/docs> while the backend is running.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/api/health` | Health and provider configuration status |
+| GET | `/api/samples` | List demo scenarios |
+| GET | `/api/samples/{sample_id}/file` | Download/view a sample PDF |
+| POST | `/api/runs?sample_id={id}` | Start a seeded demo run |
+| POST | `/api/runs` | Upload a PDF using multipart field `file` |
+| GET | `/api/runs` | List runs, optionally filtered by `verdict` |
+| GET | `/api/runs/{run_id}` | Get a complete run |
+| GET | `/api/runs/{run_id}/events` | Get recorded run events |
+| GET | `/api/runs/{run_id}/stream` | Stream run events with SSE |
+| POST | `/api/runs/{run_id}/retry` | Retry extraction for a preserved upload |
+| POST | `/api/runs/{run_id}/counterfactual` | Preview policy impact for sample runs |
+| GET | `/api/runs/{run_id}/file` | View the run's invoice PDF |
+| GET | `/api/stats` | Dashboard summary statistics |
+
+## Testing and verification
+
+Backend tests run offline:
+
+```powershell
+cd api
+.\.venv\Scripts\Activate.ps1
+$env:PYTHONPATH=(Get-Location).Path
+pytest -q
+python -m compileall -q app tests
+```
+
+Frontend typecheck and production build:
+
+```powershell
+cd web
+npx tsc --noEmit
+npm run build
+```
+
+The sample PDFs can be regenerated when needed:
+
+```powershell
+python data/generate_invoices.py
+```
+
+## Known limitations and future improvements
+
+- This is a local assignment demo, not a production accounting system.
+- SQLite and in-memory run state are intentionally simple and reset on API restart.
+- Provider extraction requires valid API credentials; the offline tests do not call providers.
+- PDF preview depends on the browser's built-in PDF viewer.
+- Uploaded PO ledger history is limited to records available in the seeded SQLite data and current demo session.
+- Future improvements could include durable authentication, a production database, richer PDF/OCR handling, configurable vendor/PO administration and broader integration tests.
+
+## Security and Git hygiene
+
+API keys, `.env` files, local databases, uploaded invoices, provider cache files, dependency folders, build output and Python caches are ignored by [`.gitignore`](.gitignore). Review `git status --ignored` before publishing and never force-add an ignored secret.
