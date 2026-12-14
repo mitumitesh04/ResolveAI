@@ -1,6 +1,6 @@
 # ResolveAI
 
-ResolveAI is a personal-project demo for investigating invoice exceptions. It combines deterministic invoice checks with an evidence-oriented investigation flow and produces a policy-driven next action for an accounts-payable reviewer.
+ResolveAI is a personal-project application for investigating invoice exceptions. It combines deterministic invoice checks with an evidence-oriented investigation flow and produces a policy-driven next action for an accounts-payable reviewer.
 
 The core principle is simple: **code checks, the agent investigates, and policy decides**.
 
@@ -12,15 +12,15 @@ The core principle is simple: **code checks, the agent investigates, and policy 
 - Run deterministic checks for vendor, PO, line matching, arithmetic, GST, duplicates, cumulative billing and bank details.
 - Use explicit validation states: pass, fail, needs review, not evaluated and not applicable.
 - Show evidence, investigation events, final decision and recommended action.
-- Include four seeded demo scenarios and sample invoice PDFs.
+- Include four seeded scenarios and sample invoice PDFs.
 - Provide run history, replayable event streams, dashboard summaries and sample-only counterfactual previews.
-- Reset the SQLite demo data whenever the API process starts.
+- Reset the SQLite seed data whenever the API process starts.
 
 ## Architecture and workflow
 
 ```mermaid
 flowchart LR
-  U[PDF upload or demo sample] --> API[FastAPI API]
+  U[PDF upload or sample] --> API[FastAPI API]
   API --> S[SQLite seed and file storage]
   API --> E[Gemini extraction]
   E --> G[Groq fallback]
@@ -45,7 +45,7 @@ InvoiceIQ/
 │   ├── .env.example         # Backend configuration template
 │   └── requirements.txt
 ├── data/
-│   ├── invoices/            # Seeded demo PDFs
+│   ├── invoices/            # Seeded sample PDFs
 │   └── generate_invoices.py
 ├── web/
 │   ├── app/                 # Next.js routes and pages
@@ -115,7 +115,7 @@ Backend variables:
 | `GEMINI_MODEL` | Gemini model name |
 | `GROQ_API_KEY` | Optional Groq extraction fallback key |
 | `GROQ_MODEL` | Groq model name |
-| `AGENT_MODE` | Agent mode, normally `fallback` for this demo |
+| `AGENT_MODE` | Agent mode, normally `fallback` for this application |
 | `EXTRACTION_PROMPT_VERSION` | Extraction prompt version marker |
 | `FRONTEND_ORIGIN` | Allowed frontend origin for CORS |
 
@@ -144,7 +144,7 @@ cd web
 npm run dev -- -H 127.0.0.1 -p 3001
 ```
 
-Open <http://127.0.0.1:3001>. Restarting the backend reseeds the clean SQLite demo database. If a port is already in use, stop the existing process or choose another port and update the matching environment variable.
+Open <http://127.0.0.1:3001>. Restarting the backend reseeds the clean SQLite database. If a port is already in use, stop the existing process or choose another port and update the matching environment variable.
 
 ## API documentation
 
@@ -153,9 +153,9 @@ Interactive FastAPI documentation is available at <http://127.0.0.1:8000/docs> w
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | `/api/health` | Health and provider configuration status |
-| GET | `/api/samples` | List demo scenarios |
+| GET | `/api/samples` | List sample scenarios |
 | GET | `/api/samples/{sample_id}/file` | Download/view a sample PDF |
-| POST | `/api/runs?sample_id={id}` | Start a seeded demo run |
+| POST | `/api/runs?sample_id={id}` | Start a seeded sample run |
 | POST | `/api/runs` | Upload a PDF using multipart field `file` |
 | GET | `/api/runs` | List runs, optionally filtered by `verdict` |
 | GET | `/api/runs/{run_id}` | Get a complete run |
@@ -194,11 +194,11 @@ python data/generate_invoices.py
 
 ## Known limitations and future improvements
 
-- This is a local assignment demo, not a production accounting system.
+- This is a local assignment application, not a production accounting system.
 - SQLite and in-memory run state are intentionally simple and reset on API restart.
 - Provider extraction requires valid API credentials; the offline tests do not call providers.
 - PDF preview depends on the browser's built-in PDF viewer.
-- Uploaded PO ledger history is limited to records available in the seeded SQLite data and current demo session.
+- Uploaded PO ledger history is limited to records available in the seeded SQLite data and current application session.
 - Future improvements could include durable authentication, a production database, richer PDF/OCR handling, configurable vendor/PO administration and broader integration tests.
 
 ## Security and Git hygiene
