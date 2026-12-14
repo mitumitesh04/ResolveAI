@@ -70,6 +70,12 @@ def ledger_for_po(po_number: str) -> list[dict]:
     return [{"invoice_number": row["invoice_id"], "line_no": row["line_no"], "qty": row["qty_billed"], "amount": row["amount_billed"]} for row in rows]
 
 
+def duplicate_history_for(invoice) -> bool:
+    with connect() as db:
+        row = db.execute("SELECT 1 FROM runs WHERE status = 'completed' AND json_extract(extraction_json, '$.invoice_number') = ? AND json_extract(extraction_json, '$.vendor_gstin') = ? LIMIT 1", (invoice.invoice_number, invoice.vendor_gstin)).fetchone()
+    return row is not None
+
+
 def shaped_run(run_id: str) -> dict:
     run = dict(RUNS[run_id])
     sample = next((item for item in samples() if item["id"] == run.get("sample_id")), None)
@@ -101,12 +107,8 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     vendor = vendor_for(invoice)
     purchase_order = po_for(sample_id) if sample else po_for_invoice(invoice)
     stored_ledger = ledger_for_po(purchase_order["po_number"]) if purchase_order else []
-    prior = sample_id == "duplicate_scanned"
+    prior = duplicate_history_for(invoice)
     ledger_qty = sum(float(entry.get("qty", 0)) for entry in stored_ledger)
-    if sample_id == "split_overrun":
-        ledger_qty = 40000
-    elif prior:
-        ledger_qty = 100
     if sample_id == "uploaded":
         prior = any(
             item.get("status") == "completed"
@@ -163,7 +165,7 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     if conclusion:
         conclusion["root_cause"] = decision["root_cause"]
     action = {"title": action_title(decision, conclusion), "body": action_body(decision, invoice, conclusion)}
-    displayed_ledger = [{"invoice_number": "KP/26-27/0391", "qty": 20000}, {"invoice_number": "KP/26-27/0402", "qty": 20000}] if sample_id == "split_overrun" else stored_ledger
+    displayed_ledger = stored_ledger
     run.update({"po": purchase_order, "ledger": displayed_ledger, "conclusion": conclusion, "decision": decision, "action": action, "status": "completed", "filename": filename})
     emit(run_id, "decide", "decision", decision)
     emit(run_id, "resolve", "action_generated", action)
