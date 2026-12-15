@@ -14,9 +14,10 @@ The core principle is simple: **code checks, the agent investigates, and policy 
 - Apply configurable line-price and cumulative-overrun tolerances when supplied through backend environment variables.
 - Use explicit validation states: pass, fail, needs review, not evaluated and not applicable.
 - Show evidence, investigation events, final decision and recommended action.
-- Include five seeded run scenarios and four supplied sample invoice PDFs.
+- Include the existing seeded run scenarios and four supplied sample invoice PDFs.
+- Upload a purchase order independently, review extracted fields, save it to procurement records, or select an existing PO during invoice upload.
 - Provide run history, replayable event streams, dashboard summaries and sample-only counterfactual previews.
-- Reset the SQLite seed data whenever the API process starts.
+- Initialize SQLite idempotently on startup without deleting uploaded records or documents.
 
 ## Architecture and workflow
 
@@ -35,7 +36,7 @@ flowchart LR
   API --> UI[Next.js web app]
 ```
 
-For an uploaded invoice, the API stores the PDF under `api/uploads/`, extracts the invoice, maps the extracted PO reference to SQLite, runs the validation pipeline, emits events, and stores the completed run. The frontend consumes the run and its server-sent event stream.
+For an uploaded invoice, the API stores the PDF under `api/uploads/`, extracts the invoice, maps either the selected PO or the extracted PO reference to SQLite, runs the validation pipeline, emits events, and stores the completed run. A PO upload is extracted first, shown for review, and saved only after required fields are verified. The frontend consumes the run and its server-sent event stream.
 
 ## Repository structure
 
@@ -148,7 +149,7 @@ cd web
 npm run dev -- -H 127.0.0.1 -p 3001
 ```
 
-Open <http://127.0.0.1:3001>. Restarting the backend reseeds the clean SQLite database. If a port is already in use, stop the existing process or choose another port and update the matching environment variable.
+Open <http://127.0.0.1:3001>. Restarting the backend preserves the SQLite database and uploaded documents. If a port is already in use, stop the existing process or choose another port and update the matching environment variable.
 
 ## API documentation
 
@@ -202,7 +203,7 @@ The tests cover the four seeded outcomes, missing critical fields, ambiguous bun
 ## Known limitations and future improvements
 
 - This is a local assignment application, not a production accounting system.
-- SQLite and in-memory run state are intentionally simple and reset on API restart.
+- SQLite records and uploaded documents persist across API restarts. The currently running in-memory task/event stream is not a job queue; refresh after a process interruption may not resume an unfinished run.
 - Provider extraction requires valid API credentials; the offline tests do not call providers.
 - Gemini receives the original PDF and may interpret image-based documents, but OCR is not included or claimed. The Groq fallback requires a readable PDF text layer; scanned or poor-quality PDFs without one are reported as unavailable and can be retried after provider configuration.
 - PDF preview depends on the browser's built-in PDF viewer.

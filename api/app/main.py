@@ -1,19 +1,18 @@
 """FastAPI surface for the ResolveAI demo pipeline."""
 import asyncio
 import hashlib
-import io
 import json
 import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
 from app.data import VENDORS, po_for, samples
-from app.db import connect, reset_seed
+from app.db import connect, initialize_db
 from app.extraction import ExtractionError, extract_pdf, extract_purchase_order_pdf, pdf_has_text_layer
 from app.pipeline.decide import decide
 from app.pipeline.fallback import investigate
@@ -30,7 +29,42 @@ UPLOAD_DIR = Path(__file__).resolve().parents[1] / "uploads"
 PO_UPLOAD_DIR = UPLOAD_DIR / "po"
 UPLOAD_DIR.mkdir(exist_ok=True)
 PO_UPLOAD_DIR.mkdir(exist_ok=True)
-reset_seed()
+initialize_db()
+
+
+def restore_persisted_runs() -> None:
+    """Rehydrate completed runs so history remains available after a restart."""
+    with connect() as db:
+        rows = db.execute("SELECT * FROM runs WHERE status = 'completed' ORDER BY rowid").fetchall()
+        event_rows = db.execute("SELECT * FROM run_events ORDER BY run_id, seq").fetchall()
+    for row in rows:
+        run = {key: row[key] for key in row.keys() if key not in {
+            "extraction_json", "checks_json", "evidence_json", "conclusion_json", "decision_json", "action_json",
+        } and row[key] is not None}
+        for column, target, default in (
+            ("extraction_json", "extraction", {}), ("checks_json", "checks", []),
+            ("evidence_json", "evidence", []), ("conclusion_json", "conclusion", None),
+            ("decision_json", "decision", None), ("action_json", "action", None),
+        ):
+            try:
+                run[target] = json.loads(row[column]) if row[column] else default
+            except (TypeError, json.JSONDecodeError):
+                run[target] = default
+        if run.get("extraction"):
+            run["invoice"] = run["extraction"]
+        EVENTS[run["id"]] = []
+        RUNS[run["id"]] = run
+    for row in event_rows:
+        if row["run_id"] not in RUNS:
+            continue
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        EVENTS[row["run_id"]].append({"run_id": row["run_id"], "seq": row["seq"], "ts": row["ts"], "stage": row["stage"], "type": row["type"], "payload": payload})
+
+
+restore_persisted_runs()
 
 
 def emit(run_id: str, stage: str, event_type: str, payload: dict) -> dict:
@@ -390,7 +424,7 @@ async def create_run(sample_id: str | None = None, file: UploadFile | None = Fil
         path.write_bytes(content)
         RUNS[run_id] = {"id": run_id, "sample_id": "uploaded", "status": "running", "file_path": str(path), "filename": file.filename, "po_reference_override": po_reference}
         with connect() as db:
-            db.execute("INSERT INTO runs(id,status,sample_id,agent_mode_used) VALUES (?,?,?,?)", (run_id, "running", "uploaded", settings.agent_mode))
+            db.execute("INSERT INTO runs(id,status,sample_id,agent_mode_used,filename,file_path,po_reference_override) VALUES (?,?,?,?,?,?,?)", (run_id, "running", "uploaded", settings.agent_mode, file.filename, str(path), po_reference))
             db.commit()
         asyncio.create_task(process_upload(run_id, content, file.filename or "invoice.pdf", po_reference))
         return {"run_id": run_id}
@@ -497,24 +531,9 @@ def get_file(run_id: str):
     if path and Path(path).exists():
         return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{Path(path).name}"'})
     sample_id = RUNS[run_id].get("sample_id")
-    candidate = Path(__file__).resolve().parents[2] / "data" / "invoices" / f"{sample_id}.pdf"
+    sample = next((item for item in samples() if item["id"] == sample_id), None)
+    filename = (sample or {}).get("pdf_file", f"{sample_id}.pdf")
+    candidate = Path(__file__).resolve().parents[2] / "data" / "invoices" / filename
     if candidate.exists():
         return FileResponse(candidate, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{candidate.name}"'})
-    if sample_id in {item["id"] for item in samples()}:
-        sample = next(item for item in samples() if item["id"] == sample_id)
-        buffer = io.BytesIO()
-        try:
-            from reportlab.pdfgen import canvas
-            pdf = canvas.Canvas(buffer)
-            pdf.setFont("Helvetica-Bold", 18)
-            pdf.drawString(48, 780, "ResolveAI demo invoice")
-            pdf.setFont("Helvetica", 11)
-            pdf.drawString(48, 748, f"Vendor: {sample['invoice'].vendor_name}")
-            pdf.drawString(48, 728, f"Invoice: {sample['invoice'].invoice_number}")
-            pdf.drawString(48, 708, f"PO: {sample['invoice'].po_reference}")
-            pdf.drawString(48, 670, f"Total: INR {sample['invoice'].total:,.2f}")
-            pdf.save()
-            return Response(buffer.getvalue(), media_type="application/pdf")
-        except ImportError:
-            return Response(b"%PDF-1.4\n%%EOF", media_type="application/pdf")
     raise HTTPException(404, "Invoice file not found")
