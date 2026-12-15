@@ -70,9 +70,9 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         vendor_status = "pass" if vendor else "fail"
         vendor_message = "Vendor matched by GSTIN." if vendor else "Vendor not found in vendor master."
     checks.append(_check("VENDOR_MATCH", vendor_status, vendor_message))
-    approved = bool(vendor and vendor.get("approved", True))
-    vendor_status = "pass" if approved else ("not_evaluated" if not vendor else "fail")
-    checks.append(_check("VENDOR_APPROVED", vendor_status, "Vendor is approved." if approved else "Vendor approval was not evaluated because the vendor is missing from vendor master." if not vendor else "Vendor is not approved in vendor master."))
+    approved = vendor.get("approved") if vendor else None
+    vendor_status = "not_evaluated" if not vendor else ("needs_review" if approved is None else ("pass" if bool(approved) else "fail"))
+    checks.append(_check("VENDOR_APPROVED", vendor_status, "Vendor is approved." if approved is True else "Vendor approval was not evaluated because the vendor is missing from vendor master." if not vendor else "Vendor approval is not recorded in vendor master." if approved is None else "Vendor is not approved in vendor master."))
     po_status = "pass" if po else ("needs_review" if not invoice.po_reference else "fail")
     po_message = f"Matched {po['po_number']}." if po else ("PO matching was not evaluated because the invoice has no PO reference. Provide a PO number or supporting procurement evidence." if not invoice.po_reference else "The extracted PO reference did not match a purchase order in the ledger.")
     checks.append(_check("PO_FOUND", po_status, po_message))

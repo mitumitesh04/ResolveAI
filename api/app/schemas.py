@@ -52,3 +52,30 @@ class Policy(BaseModel):
     cumulative_overrun_tolerance_pct: float | None = None
     accept_tax_inclusive_reconciliation: bool = True
 
+class PurchaseOrderLine(BaseModel):
+    line_no: int | None = None
+    description: str | None = None
+    hsn: str | None = None
+    qty: float | None = None
+    uom: str = "units"
+    unit_price: float | None = None
+    amount: float | None = None
+
+class PurchaseOrderDraft(BaseModel):
+    po_number: str | None = None
+    supplier_name: str | None = None
+    supplier_gstin: str | None = None
+    po_date: date | None = None
+    required_by: date | None = None
+    currency: str = "INR"
+    place_of_supply: str | None = None
+    buyer_name: str | None = None
+    buyer_gstin: str | None = None
+    lines: list[PurchaseOrderLine] = Field(default_factory=list)
+    taxable_value: float | None = None
+    cgst: float | None = None
+    sgst: float | None = None
+    igst: float | None = None
+    total: float | None = None
+    field_confidence: dict[str, float] = Field(default_factory=dict)
+

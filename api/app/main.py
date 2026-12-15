@@ -6,7 +6,7 @@ import json
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -14,12 +14,12 @@ from pydantic import BaseModel
 from app.config import settings
 from app.data import VENDORS, po_for, samples
 from app.db import connect, reset_seed
-from app.extraction import ExtractionError, extract_pdf, pdf_has_text_layer
+from app.extraction import ExtractionError, extract_pdf, extract_purchase_order_pdf, pdf_has_text_layer
 from app.pipeline.decide import decide
 from app.pipeline.fallback import investigate
 from app.pipeline.rules import run_checks
 from app.pipeline.validator import validate
-from app.schemas import Policy
+from app.schemas import Policy, PurchaseOrderDraft
 
 app = FastAPI(title="ResolveAI", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin, "http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:3001", "http://127.0.0.1:3001"], allow_methods=["*"], allow_headers=["*"])
@@ -27,7 +27,9 @@ app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin, "htt
 RUNS: dict[str, dict] = {}
 EVENTS: dict[str, list[dict]] = {}
 UPLOAD_DIR = Path(__file__).resolve().parents[1] / "uploads"
+PO_UPLOAD_DIR = UPLOAD_DIR / "po"
 UPLOAD_DIR.mkdir(exist_ok=True)
+PO_UPLOAD_DIR.mkdir(exist_ok=True)
 reset_seed()
 
 
@@ -42,7 +44,12 @@ def emit(run_id: str, stage: str, event_type: str, payload: dict) -> dict:
 
 
 def vendor_for(invoice):
-    return next((vendor for vendor in VENDORS if vendor["gstin"] == invoice.vendor_gstin), None)
+    if invoice.vendor_gstin:
+        with connect() as db:
+            row = db.execute("SELECT id,name,gstin,state_code,bank_account_last4,bank_ifsc,approved FROM vendors WHERE gstin = ? COLLATE NOCASE", (invoice.vendor_gstin.strip(),)).fetchone()
+        if row:
+            return dict(row)
+    return next((vendor for vendor in VENDORS if vendor["gstin"].casefold() == (invoice.vendor_gstin or "").strip().casefold()), None)
 
 
 def configured_policy() -> Policy:
@@ -66,6 +73,34 @@ def po_for_invoice(invoice):
          if po_for(sample["id"])["po_number"].strip().casefold() == reference.casefold()),
         None,
     )
+
+
+def po_record(po_number: str) -> dict | None:
+    with connect() as db:
+        row = db.execute("SELECT * FROM purchase_orders WHERE po_number = ? COLLATE NOCASE", (po_number,)).fetchone()
+    if not row:
+        return None
+    record = dict(row)
+    record["lines"] = json.loads(record.pop("lines_json") or "[]")
+    record["amendments"] = json.loads(record.pop("amendments_json") or "[]")
+    if record.get("extraction_json"):
+        record["extraction"] = json.loads(record["extraction_json"])
+    record.pop("extraction_json", None)
+    ledger = ledger_for_po(po_number)
+    billed_by_line = {}
+    for entry in ledger:
+        billed_by_line[entry["line_no"]] = billed_by_line.get(entry["line_no"], 0) + float(entry.get("qty", 0))
+    for index, line in enumerate(record["lines"], 1):
+        line_no = line.get("line_no", index)
+        line["billed_qty"] = billed_by_line.get(line_no, 0)
+        line["remaining_qty"] = max(0, float(line.get("qty") or 0) - line["billed_qty"])
+    record["ledger"] = ledger
+    record["vendor"] = next((vendor for vendor in VENDORS if vendor["id"] == record["vendor_id"]), None)
+    if not record["vendor"]:
+        with connect() as db:
+            vendor_row = db.execute("SELECT id,name,gstin,state_code,bank_account_last4,bank_ifsc,approved FROM vendors WHERE id = ?", (record["vendor_id"],)).fetchone()
+        record["vendor"] = dict(vendor_row) if vendor_row else None
+    return record
 
 
 def ledger_for_po(po_number: str) -> list[dict]:
@@ -210,7 +245,7 @@ async def fail_upload(run_id: str, message: str, error_payload: dict | None = No
         db.commit()
 
 
-async def process_upload(run_id: str, content: bytes, filename: str) -> None:
+async def process_upload(run_id: str, content: bytes, filename: str, po_reference_override: str | None = None) -> None:
     emit(run_id, "ingest", "stage_started", {"filename": filename})
     emit(run_id, "ingest", "ingested", {"pages": 1, "filename": filename, "has_text_layer": pdf_has_text_layer(content), "sha256": hashlib.sha256(content).hexdigest()})
     emit(run_id, "ingest", "stage_completed", {"duration_ms": 1})
@@ -219,6 +254,8 @@ async def process_upload(run_id: str, content: bytes, filename: str) -> None:
     except ExtractionError as error:
         await fail_upload(run_id, str(error), error.as_payload())
         return
+    if po_reference_override:
+        invoice = invoice.model_copy(update={"po_reference": po_reference_override})
     await process_invoice(run_id, invoice, "uploaded", source, filename, ingest_already_emitted=True)
 
 
@@ -243,8 +280,100 @@ def sample_file(sample_id: str):
     return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{path.name}"'})
 
 
+class PurchaseOrderSave(BaseModel):
+    draft: PurchaseOrderDraft
+    document_token: str | None = None
+    document_hash: str | None = None
+
+
+def validate_po_draft(draft: PurchaseOrderDraft) -> list[str]:
+    errors = []
+    if not draft.po_number: errors.append("PO number is required.")
+    if not draft.supplier_name: errors.append("Supplier name is required.")
+    if not draft.supplier_gstin: errors.append("Supplier GSTIN is required.")
+    if not draft.lines: errors.append("At least one PO line is required.")
+    for index, line in enumerate(draft.lines, 1):
+        if not line.description: errors.append(f"Line {index} description is required.")
+        if line.qty is None or line.qty <= 0: errors.append(f"Line {index} quantity must be positive.")
+        if line.unit_price is None or line.unit_price < 0: errors.append(f"Line {index} unit price is required.")
+    return errors
+
+
+@app.get("/api/purchase-orders")
+def list_purchase_orders(q: str | None = None):
+    term = f"%{q.strip()}%" if q and q.strip() else "%"
+    with connect() as db:
+        rows = db.execute("SELECT po.po_number,po.vendor_id,po.issue_date,po.required_by,po.status,po.currency,po.verification_status,v.name AS vendor_name,v.gstin AS vendor_gstin FROM purchase_orders po LEFT JOIN vendors v ON v.id=po.vendor_id WHERE po.po_number LIKE ? COLLATE NOCASE OR v.name LIKE ? COLLATE NOCASE ORDER BY po.issue_date DESC, po.po_number", (term, term)).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/purchase-orders/extract")
+async def extract_purchase_order(file: UploadFile = File(...)):
+    if file.content_type != "application/pdf":
+        raise HTTPException(415, "Only PDF purchase orders are supported")
+    content = await file.read()
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(413, "PDF must be 10 MB or smaller")
+    document_hash = hashlib.sha256(content).hexdigest()
+    with connect() as db:
+        existing = db.execute("SELECT po_number FROM purchase_orders WHERE document_hash = ?", (document_hash,)).fetchone()
+    if existing:
+        return {"duplicate": True, "existing_po": po_record(existing["po_number"]), "document_hash": document_hash}
+    token = str(uuid.uuid4())
+    path = PO_UPLOAD_DIR / f"{token}.pdf"
+    path.write_bytes(content)
+    try:
+        draft, source, _ = await extract_purchase_order_pdf(content, file.filename or "purchase-order.pdf")
+    except ExtractionError as error:
+        raise HTTPException(503, {"message": str(error), "detail": error.as_payload()})
+    return {"duplicate": False, "document_token": token, "document_hash": document_hash, "source": source, "draft": draft.model_dump(mode="json"), "validation_errors": validate_po_draft(draft)}
+
+
+@app.post("/api/purchase-orders")
+def save_purchase_order(body: PurchaseOrderSave):
+    errors = validate_po_draft(body.draft)
+    if errors:
+        raise HTTPException(422, {"message": "PO requires verification before saving.", "errors": errors})
+    po_number = body.draft.po_number.strip()
+    document_hash = body.document_hash
+    with connect() as db:
+        existing = db.execute("SELECT po_number FROM purchase_orders WHERE po_number = ? COLLATE NOCASE OR (? IS NOT NULL AND document_hash = ?)", (po_number, document_hash, document_hash)).fetchone()
+        if existing:
+            return {"duplicate": True, "purchase_order": po_record(existing["po_number"])}
+        vendor = db.execute("SELECT id FROM vendors WHERE gstin = ? COLLATE NOCASE", (body.draft.supplier_gstin.strip(),)).fetchone()
+        vendor_id = vendor["id"] if vendor else f"vendor-{uuid.uuid4()}"
+        if not vendor:
+            db.execute("INSERT INTO vendors(id,name,gstin,state_code,address,bank_account_last4,bank_ifsc,approved) VALUES (?,?,?,?,?,?,?,?)", (vendor_id, body.draft.supplier_name.strip(), body.draft.supplier_gstin.strip(), (body.draft.supplier_gstin or "")[:2], "", None, None, None))
+        source_document = None
+        if body.document_token:
+            source_path = PO_UPLOAD_DIR / f"{body.document_token}.pdf"
+            if source_path.exists(): source_document = str(source_path.relative_to(UPLOAD_DIR.parent.parent)).replace("\\", "/")
+        db.execute("INSERT INTO purchase_orders(id,po_number,vendor_id,issue_date,required_by,status,currency,lines_json,amendments_json,source_document,verification_status,extraction_json,document_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (po_number, po_number, vendor_id, body.draft.po_date.isoformat() if body.draft.po_date else None, body.draft.required_by.isoformat() if body.draft.required_by else None, "open", body.draft.currency or "INR", json.dumps([line.model_dump(mode="json") for line in body.draft.lines]), json.dumps([]), source_document, "verified", json.dumps(body.draft.model_dump(mode="json")), document_hash))
+        db.commit()
+    return {"duplicate": False, "purchase_order": po_record(po_number)}
+
+
+@app.get("/api/purchase-orders/{po_number}")
+def get_purchase_order(po_number: str):
+    record = po_record(po_number)
+    if not record:
+        raise HTTPException(404, "Purchase order not found")
+    return record
+
+
+@app.get("/api/purchase-orders/{po_number}/file")
+def get_purchase_order_file(po_number: str):
+    record = po_record(po_number)
+    if not record or not record.get("source_document"):
+        raise HTTPException(404, "Original purchase order document is not available")
+    path = Path(__file__).resolve().parents[2] / record["source_document"]
+    if not path.exists():
+        raise HTTPException(404, "Original purchase order document is not available")
+    return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{path.name}"'})
+
+
 @app.post("/api/runs")
-async def create_run(sample_id: str | None = None, file: UploadFile | None = File(default=None)):
+async def create_run(sample_id: str | None = None, file: UploadFile | None = File(default=None), po_reference: str | None = Form(default=None)):
     if not sample_id and not file:
         raise HTTPException(400, "Provide sample_id or a PDF file")
     run_id = str(uuid.uuid4())
@@ -255,13 +384,15 @@ async def create_run(sample_id: str | None = None, file: UploadFile | None = Fil
         content = await file.read()
         if len(content) > 10 * 1024 * 1024:
             raise HTTPException(413, "PDF must be 10 MB or smaller")
+        if po_reference and not po_record(po_reference):
+            raise HTTPException(404, "Selected purchase order was not found")
         path = UPLOAD_DIR / f"{run_id}.pdf"
         path.write_bytes(content)
-        RUNS[run_id] = {"id": run_id, "sample_id": "uploaded", "status": "running", "file_path": str(path), "filename": file.filename}
+        RUNS[run_id] = {"id": run_id, "sample_id": "uploaded", "status": "running", "file_path": str(path), "filename": file.filename, "po_reference_override": po_reference}
         with connect() as db:
             db.execute("INSERT INTO runs(id,status,sample_id,agent_mode_used) VALUES (?,?,?,?)", (run_id, "running", "uploaded", settings.agent_mode))
             db.commit()
-        asyncio.create_task(process_upload(run_id, content, file.filename or "invoice.pdf"))
+        asyncio.create_task(process_upload(run_id, content, file.filename or "invoice.pdf", po_reference))
         return {"run_id": run_id}
     if sample_id not in {item["id"] for item in samples()}:
         raise HTTPException(404, "Unknown sample")
@@ -304,14 +435,15 @@ async def retry_run(run_id: str):
     if not path.exists():
         raise HTTPException(404, "The original uploaded PDF is no longer available")
     content = path.read_bytes()
+    po_reference_override = run.get("po_reference_override")
     run.clear()
-    run.update({"id": run_id, "sample_id": "uploaded", "status": "running", "file_path": str(path), "filename": path.name})
+    run.update({"id": run_id, "sample_id": "uploaded", "status": "running", "file_path": str(path), "filename": path.name, "po_reference_override": po_reference_override})
     EVENTS[run_id] = []
     with connect() as db:
         db.execute("DELETE FROM run_events WHERE run_id=?", (run_id,))
         db.execute("UPDATE runs SET status=?,stage=?,verdict=NULL,root_cause=NULL,extraction_json=NULL,checks_json=NULL,evidence_json=NULL,conclusion_json=NULL,decision_json=NULL,action_json=NULL WHERE id=?", ("running", "ingest", run_id))
         db.commit()
-    asyncio.create_task(process_upload(run_id, content, path.name))
+    asyncio.create_task(process_upload(run_id, content, path.name, po_reference_override))
     return {"run_id": run_id}
 
 

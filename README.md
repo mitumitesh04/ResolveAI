@@ -47,7 +47,8 @@ InvoiceIQ/
 │   ├── .env.example         # Backend configuration template
 │   └── requirements.txt
 ├── data/
-│   └── invoices/            # Supplied sample PDFs
+│   ├── invoices/            # Supplied sample PDFs
+│   └── purchase_orders/     # Seeded procurement documents
 ├── web/
 │   ├── app/                 # Next.js routes and pages
 │   ├── components/          # Shared UI components
@@ -158,6 +159,11 @@ Interactive FastAPI documentation is available at <http://127.0.0.1:8000/docs> w
 | GET | `/api/health` | Health and provider configuration status |
 | GET | `/api/samples` | List sample scenarios |
 | GET | `/api/samples/{sample_id}/file` | Download/view a sample PDF |
+| GET | `/api/purchase-orders?q={query}` | Search procurement records by PO number or vendor |
+| GET | `/api/purchase-orders/{po_number}` | Get PO lines, ledger and remaining quantities |
+| GET | `/api/purchase-orders/{po_number}/file` | View the stored PO document |
+| POST | `/api/purchase-orders/extract` | Extract a new PO PDF for human review |
+| POST | `/api/purchase-orders` | Save a reviewed PO and vendor record idempotently |
 | POST | `/api/runs?sample_id={id}` | Start a seeded sample run |
 | POST | `/api/runs` | Upload a PDF using multipart field `file` |
 | GET | `/api/runs` | List runs, optionally filtered by `verdict` |

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Check, Circle, Copy, FileUp, LoaderCircle, Mail, SlidersHorizontal, X, ZoomIn, ZoomOut, ChevronLeft, ChevronRight, ExternalLink } from 'lucide-react';
-import { API, Event, Run, Sample, counterfactual, createSampleRun, humanRoot, money, uploadRun, verdictLabel, verdictTone } from '../lib/api';
+import { API, Event, Run, Sample, counterfactual, createSampleRun, getPurchaseOrders, humanRoot, money, uploadRun, verdictLabel, verdictTone } from '../lib/api';
 import { stageStatus, stages } from '../lib/runReducer';
 
 import { useRouter } from 'next/navigation';
@@ -14,7 +14,7 @@ export function TopBar() {
   return <>
     <header className="topbar"><div className="container topbar-inner">
       <a className="wordmark" href="/">ResolveAI</a>
-      <nav className="nav"><a href="/runs">Runs</a><a href="/dashboard">Dashboard</a><a href="/how-it-works">How it works</a><button className="button primary" onClick={() => setOpen(true)}><FileUp size={16} /> Upload invoice</button></nav>
+      <nav className="nav"><a href="/runs">Runs</a><a href="/procurement">Procurement</a><a href="/dashboard">Dashboard</a><a href="/how-it-works">How it works</a><button className="button primary" onClick={() => setOpen(true)}><FileUp size={16} /> Upload invoice</button></nav>
     </div></header>
     <UploadDialog open={open} onClose={() => setOpen(false)} />
   </>;
@@ -28,18 +28,23 @@ export function UploadDialog({ open, onClose }: { open: boolean; onClose: () => 
   const router = useRouter();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [purchaseOrders, setPurchaseOrders] = useState<any[]>([]);
+  const [selectedPo, setSelectedPo] = useState('');
+  useEffect(() => { if (open) getPurchaseOrders().then(setPurchaseOrders).catch(() => setPurchaseOrders([])); }, [open]);
   if (!open) return null;
   async function submit(file?: File) {
     if (!file) return;
     if (file.type !== 'application/pdf') { setError('Please choose a PDF file.'); return; }
     if (file.size > 10 * 1024 * 1024) { setError('PDFs must be 10 MB or smaller.'); return; }
     setBusy(true); setError('');
-    try { const result = await uploadRun(file); onClose(); router.push(`/runs/${result.run_id}`); }
+    try { const result = await uploadRun(file, selectedPo || undefined); onClose(); router.push(`/runs/${result.run_id}`); }
     catch (caught: any) { setError(caught.message); }
     finally { setBusy(false); }
   }
   return <div className="drawer-backdrop" onClick={onClose}><div className="drawer" onClick={event => event.stopPropagation()}>
     <div className="panel-head"><h2>Upload invoice</h2><button className="button" onClick={onClose}><X size={16} /></button></div>
+    <label className="small muted">Existing PO (optional)<select className="select" value={selectedPo} onChange={event => setSelectedPo(event.target.value)}><option value="">Let ResolveAI identify the PO</option>{purchaseOrders.map(po => <option value={po.po_number} key={po.po_number}>{po.po_number} · {po.vendor_name || po.vendor_gstin}</option>)}</select></label>
+    <p className="small muted">Need to add a new PO? <a href="/procurement">Upload it in Procurement</a>.</p>
     <Dropzone onFile={submit} busy={busy} />{error && <p className="rejected">{error}</p>}
   </div></div>;
 }
