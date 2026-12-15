@@ -16,7 +16,13 @@ def decide(extraction, checks, conclusion, policy: Policy | None = None):
     reasons = [message(check) for check in checks if (check.get("status") if isinstance(check, dict) else check.status) not in ("pass", "not_applicable", "not_evaluated")]
 
     def result(verdict, rule, root_cause):
-        evidence_refs = ["EV-TAX-01"] if root_cause in ("TAX_INCLUSIVE_PRESENTATION", "GST_MISMATCH") else (["EV-01"] if root_cause == "CUMULATIVE_OVERBILLING" else [])
+        evidence_refs = {
+            "BANK_DETAILS_MISMATCH": ["EV-BANK-01"],
+            "DUPLICATE_INVOICE": ["EV-DUP-01"],
+            "CUMULATIVE_OVERBILLING": ["EV-01"],
+            "TAX_INCLUSIVE_PRESENTATION": ["EV-TAX-01"],
+            "GST_MISMATCH": ["EV-TAX-01"],
+        }.get(root_cause, [])
         rule_check = {"R1_BANK_MISMATCH": "BANK_DETAILS", "R2_EXACT_DUPLICATE": "DUPLICATE_CHECK", "R4_INVALID_ARITHMETIC": "TOTAL_ARITHMETIC", "R5_VENDOR_NOT_APPROVED": "VENDOR_APPROVED", "R6_VENDOR_NOT_FOUND": "VENDOR_MATCH", "R7_EXTRACTION_INCOMPLETE": "EXTRACTION_CONFIDENCE", "R8_MISSING_PO": "PO_FOUND", "R9_CUMULATIVE_OVERRUN": "CUMULATIVE_PO", "R12_LINE_MISMATCH": "LINE_MATCH", "R13_GST_MISMATCH": "GST_CHECK"}.get(rule)
         primary_check = by.get(rule_check) if rule_check else None
         primary_reason = message(primary_check) if primary_check else (reasons[0] if reasons else "All evaluated checks passed.")

@@ -70,10 +70,25 @@ def ledger_for_po(po_number: str) -> list[dict]:
     return [{"invoice_number": row["invoice_id"], "line_no": row["line_no"], "qty": row["qty_billed"], "amount": row["amount_billed"]} for row in rows]
 
 
-def duplicate_history_for(invoice) -> bool:
+def duplicate_history_for(invoice) -> dict | None:
+    """Return the best prior-invoice match, with enough detail for evidence."""
+    def line_signature(value):
+        return sorted((str(line.get("description", "")).strip().casefold(), float(line.get("qty", 0)), float(line.get("unit_price", 0))) for line in value or [])
+
     with connect() as db:
-        row = db.execute("SELECT 1 FROM runs WHERE status = 'completed' AND json_extract(extraction_json, '$.invoice_number') = ? AND json_extract(extraction_json, '$.vendor_gstin') = ? LIMIT 1", (invoice.invoice_number, invoice.vendor_gstin)).fetchone()
-    return row is not None
+        rows = db.execute("SELECT id, extraction_json FROM runs WHERE status = 'completed' ORDER BY rowid DESC").fetchall()
+    for row in rows:
+        try:
+            prior = json.loads(row["extraction_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        if prior.get("vendor_gstin") != invoice.vendor_gstin:
+            continue
+        if prior.get("invoice_number") == invoice.invoice_number:
+            return {"match_type": "confirmed", "invoice_number": prior.get("invoice_number"), "run_id": row["id"], "reason": "same invoice number and vendor"}
+        if prior.get("total") == invoice.total and line_signature(prior.get("lines")) == line_signature([line.model_dump() for line in invoice.lines]):
+            return {"match_type": "potential", "invoice_number": prior.get("invoice_number"), "run_id": row["id"], "reason": "same vendor, total and commercial lines"}
+    return None
 
 
 def shaped_run(run_id: str) -> dict:
@@ -94,12 +109,18 @@ def shaped_run(run_id: str) -> dict:
 def action_title(decision: dict, conclusion: dict | None) -> str:
     if (conclusion or {}).get("root_cause") == "TAX_INCLUSIVE_PRESENTATION":
         return "Request GST-compliant invoice"
+    if decision.get("root_cause") == "BANK_DETAILS_MISMATCH":
+        return "Verify vendor bank details before payment"
     return {"APPROVE": "Ready for payment", "REJECT": "Return invoice to vendor"}.get(decision["verdict"], "Review invoice exception")
 
 
 def action_body(decision: dict, invoice, conclusion: dict | None) -> str:
     root = (conclusion or {}).get("root_cause", "None")
-    return f"Invoice {invoice.invoice_number} is {decision['verdict'].replace('_', ' ').lower()}. Root cause: {root}."
+    primary = decision.get("primary_reason") or "No primary exception was identified."
+    secondary = decision.get("secondary_reasons") or []
+    detail = f" Secondary exceptions: {'; '.join(secondary)}." if secondary else ""
+    approval = " Human approval is required before payment." if decision["verdict"] not in ("APPROVE", "APPROVE_WITH_NOTE") else ""
+    return f"Invoice {invoice.invoice_number} is {decision['verdict'].replace('_', ' ').lower()}. Primary reason: {primary}. Root cause: {root}.{detail}{approval}"
 
 
 async def process_invoice(run_id: str, invoice, sample_id: str, extraction_source: str = "demo", filename: str | None = None, ingest_already_emitted: bool = False) -> None:
@@ -107,22 +128,9 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     vendor = vendor_for(invoice)
     purchase_order = po_for(sample_id) if sample else po_for_invoice(invoice)
     stored_ledger = ledger_for_po(purchase_order["po_number"]) if purchase_order else []
-    prior = duplicate_history_for(invoice)
+    duplicate_match = duplicate_history_for(invoice)
+    prior = bool(duplicate_match)
     ledger_qty = sum(float(entry.get("qty", 0)) for entry in stored_ledger)
-    if sample_id == "uploaded":
-        prior = any(
-            item.get("status") == "completed"
-            and item.get("id") != run_id
-            and item.get("invoice", {}).get("invoice_number") == invoice.invoice_number
-            for item in RUNS.values()
-        )
-        ledger_qty += sum(
-            sum(float(line.get("qty", 0)) for line in item.get("invoice", {}).get("lines", []))
-            for item in RUNS.values()
-            if item.get("status") == "completed"
-            and item.get("id") != run_id
-            and item.get("invoice", {}).get("po_reference") == invoice.po_reference
-        )
     run = RUNS[run_id]
     if not ingest_already_emitted:
         emit(run_id, "ingest", "stage_started", {})
@@ -139,11 +147,17 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     emit(run_id, "extract", "stage_completed", {"duration_ms": 20})
     emit(run_id, "match", "stage_started", {})
     emit(run_id, "match", "stage_completed", {"vendor": vendor["name"] if vendor else None, "po": purchase_order["po_number"] if purchase_order else None, "po_match_method": "explicit" if purchase_order else "not_found", "duration_ms": 1})
-    checks = run_checks(invoice, vendor, purchase_order, ledger_qty, prior)
+    checks = run_checks(invoice, vendor, purchase_order, ledger_qty, prior, ledger_lines=stored_ledger, duplicate_match=duplicate_match)
     run["checks"] = [check.model_dump() for check in checks]
     for check in checks:
         emit(run_id, "checks", "check_result", check.model_dump())
     run["evidence"] = [{"evidence_id": "EV-TAX-01", "source": "Invoice tax fields", "data": {"cgst": invoice.cgst, "sgst": invoice.sgst, "igst": invoice.igst, "total_tax": invoice.total_tax, "tax_breakup_present": invoice.tax_breakup_present}}]
+    if purchase_order:
+        run["evidence"].append({"evidence_id": "EV-01", "source": "PO ledger", "data": {"po_number": purchase_order["po_number"], "lines": stored_ledger, "ordered_lines": purchase_order["lines"]}})
+    if duplicate_match:
+        run["evidence"].append({"evidence_id": "EV-DUP-01", "source": "Invoice history", "data": duplicate_match})
+    if vendor:
+        run["evidence"].append({"evidence_id": "EV-BANK-01", "source": "Vendor master comparison", "data": {"expected_account_last4": f"••••{vendor.get('bank_account_last4', '')[-4:]}", "actual_account_last4": f"••••{(invoice.bank_account_last4 or '')[-4:]}", "expected_ifsc": vendor.get("bank_ifsc"), "actual_ifsc": invoice.bank_ifsc}})
     if all(check.status == "pass" for check in checks):
         conclusion = None
         emit(run_id, "investigate", "investigation_skipped", {"reason": "All checks passed"})
@@ -152,11 +166,11 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
         emit(run_id, "investigate", "investigation_skipped", {"reason": "No PO reference; PO ledger investigation skipped."})
     else:
         emit(run_id, "investigate", "stage_started", {})
-        conclusion = investigate(checks, invoice, purchase_order, ledger_qty, prior)
-        run["evidence"].append({"evidence_id": "EV-01", "source": "PO ledger", "data": {"po_number": purchase_order["po_number"], "billed_qty": ledger_qty, "ordered_qty": sum(line["qty"] for line in purchase_order["lines"])}})
-        conclusion["evidence"] = [{"evidence_id": "EV-01", "field_path": "data.billed_qty", "value": ledger_qty}]
+        conclusion = investigate(checks, invoice, purchase_order, ledger_qty, prior, ledger_lines=stored_ledger, duplicate_match=duplicate_match)
+        conclusion["evidence"] = conclusion.get("evidence") or ([{"evidence_id": "EV-01", "field_path": "data.lines", "value": stored_ledger}] if purchase_order else [])
         emit(run_id, "investigate", "agent_step", {"kind": "tool_call", "tool": "get_po_ledger", "purpose": "Check prior billing against the purchase order."})
-        emit(run_id, "investigate", "agent_step", {"kind": "tool_result", "tool": "get_po_ledger", "evidence_id": "EV-01", "summary": f"{purchase_order['po_number'] if purchase_order else 'No PO'}: {ledger_qty:,.0f} units already billed."})
+        line_summary = "; ".join(f"line {item['line_no']}: {item['qty']:,.0f} prior" for item in stored_ledger) or "no prior line billing"
+        emit(run_id, "investigate", "agent_step", {"kind": "tool_result", "tool": "get_po_ledger", "evidence_id": "EV-01", "summary": f"{purchase_order['po_number']}: {line_summary}."})
         emit(run_id, "investigate", "agent_step", {"kind": "conclusion", **conclusion})
         validation = validate(conclusion, run["evidence"])
         conclusion["validated"] = validation["passed"]
@@ -318,7 +332,10 @@ def counterfactual(run_id: str, body: Counterfactual):
         raise HTTPException(400, "Counterfactual preview is available for sample runs only")
     policy = Policy(**{**Policy().model_dump(), **body.policy_overrides})
     invoice = sample["invoice"]
-    checks = run_checks(invoice, vendor_for(invoice), po_for(sample["id"]), 40000 if sample["id"] == "split_overrun" else 0, sample["id"] == "duplicate_scanned", policy)
+    preview_po = po_for(sample["id"])
+    preview_ledger = ledger_for_po(preview_po["po_number"]) if preview_po else []
+    preview_match = {"match_type": "confirmed", "invoice_number": invoice.invoice_number} if sample["id"] == "duplicate_scanned" else None
+    checks = run_checks(invoice, vendor_for(invoice), preview_po, policy=policy, ledger_lines=preview_ledger, duplicate_match=preview_match)
     after = decide(invoice.model_dump(), [check.model_dump() for check in checks], run.get("conclusion"), policy)
     return {"before": run.get("decision"), "after": after, "changed_inputs": list(body.policy_overrides)}
 

@@ -141,8 +141,11 @@ function InvoiceViewer({ run }: { run: Run }) {
 
 function LedgerPanel({ run }: { run: Run }) {
   const { ordered, billed } = quantities(run); const lines = run.po?.lines || [];
+  const currentLines = run.invoice?.lines || [];
+  const ledgerByLine = new Map<number, number>();
+  (run.ledger || []).forEach((entry: any) => { const lineNo = Number(entry.line_no || 1); ledgerByLine.set(lineNo, (ledgerByLine.get(lineNo) || 0) + Number(entry.qty || 0)); });
   if (!lines.length) return <p className="muted">No purchase order was linked to this invoice.</p>;
-  return <div><div className="ledger-summary"><strong>{billed.toLocaleString('en-IN')} billed</strong><span>{ordered.toLocaleString('en-IN')} ordered</span></div>{lines.map((line: any, index: number) => { const invoiceLine = run.invoice?.lines?.[index]; return <div className="ledger-line" key={line.description}><strong>{line.description}</strong><p className="small muted">{line.qty.toLocaleString('en-IN')} ordered · {invoiceLine?.qty?.toLocaleString('en-IN') || 0} on invoice</p><div className="progress"><span style={{ width: `${Math.min(100, billed / Math.max(ordered, 1) * 100)}%` }} /></div></div>; })}</div>;
+  return <div><div className="ledger-summary"><strong>{billed.toLocaleString('en-IN')} billed</strong><span>{ordered.toLocaleString('en-IN')} ordered</span></div>{lines.map((line: any, index: number) => { const previous = ledgerByLine.get(Number(line.line_no || index + 1)) || 0; const current = Number(currentLines[index]?.qty || 0); const cumulative = previous + current; return <div className="ledger-line" key={line.description}><strong>{line.description}</strong><p className="small muted">{previous.toLocaleString('en-IN')} prior + {current.toLocaleString('en-IN')} current = {cumulative.toLocaleString('en-IN')} cumulative · {line.qty.toLocaleString('en-IN')} ordered</p><div className="progress"><span style={{ width: `${Math.min(100, cumulative / Math.max(line.qty, 1) * 100)}%` }} /></div></div>; })}</div>;
 }
 
 function EvidencePanel({ evidence }: { evidence: any[] }) {

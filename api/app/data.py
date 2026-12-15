@@ -21,7 +21,7 @@ LEDGER_HISTORY = [
 ]
 
 DUPLICATE_HISTORY = [
- {"invoice_number":"SIS/26-27/0171","vendor_gstin":"29ABCPS1234K1Z5","po_reference":"PO-2033","total":212400},
+ {"invoice_number":"SIS/26-27/0171","vendor_gstin":"29ABCPS1234K1Z5","po_reference":"PO-2033","total":177000,"lines":[{"description":"Industrial safety gloves","qty":200,"unit_price":450},{"description":"Industrial safety helmets","qty":50,"unit_price":1200}]},
 ]
 def samples():
  return [

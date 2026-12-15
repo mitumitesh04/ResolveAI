@@ -12,7 +12,26 @@ def _state_code(gstin: str | None) -> str | None:
     return gstin[:2] if gstin and len(gstin) >= 2 else None
 
 
-def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, ledger_qty: float = 0, prior_fingerprint: bool = False, policy: Policy | None = None):
+def _line_number(line: dict, index: int) -> int:
+    return int(line.get("line_no", index + 1))
+
+
+def _match_po_line(invoice_line, po_lines, used=None):
+    used = used or set()
+    candidates = [(index, item) for index, item in enumerate(po_lines) if index not in used]
+    if not candidates:
+        candidates = list(enumerate(po_lines))
+    return max(candidates, key=lambda pair: len(set(pair[1]["description"].lower().split()) & set(invoice_line.description.lower().split())))
+
+
+def _masked_account(value):
+    if not value:
+        return None
+    digits = "".join(character for character in str(value) if character.isdigit())
+    return f"••••{digits[-4:]}" if digits else "[not available]"
+
+
+def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, ledger_qty: float = 0, prior_fingerprint: bool = False, policy: Policy | None = None, ledger_lines: list[dict] | None = None, duplicate_match: dict | None = None):
     policy = policy or Policy()
     checks = []
     critical = [invoice.total, invoice.invoice_number, invoice.vendor_gstin]
@@ -30,8 +49,10 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
     else:
         line_fail = False
         line_warn = False
+        used_lines = set()
         for line in invoice.lines:
-            po_line = max(po["lines"], key=lambda item: len(set(item["description"].lower().split()) & set(line.description.lower().split())))
+            po_index, po_line = _match_po_line(line, po["lines"], used_lines)
+            used_lines.add(po_index)
             variance = abs(line.unit_price - po_line["unit_price"]) / po_line["unit_price"] * 100
             inclusive_price = invoice.tax_inclusive_flag and isclose(line.unit_price, po_line["unit_price"] * 1.18, abs_tol=1)
             if line.qty > po_line["qty"]:
@@ -86,23 +107,54 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         checks.append(_check("CUMULATIVE_PO", "not_applicable", "Cumulative PO billing was not evaluated because no purchase order is available."))
     else:
         ordered = sum(line["qty"] for line in po["lines"])
-        billed = ledger_qty + sum(line.qty for line in invoice.lines)
+        prior_by_line = {_line_number(line, index): float(line.get("qty", line.get("qty_billed", 0))) for index, line in enumerate(ledger_lines or [])}
+        if ledger_lines is None:
+            prior_by_line = {1: float(ledger_qty)}
+        used_lines = set()
+        current_by_line = {}
+        for line in invoice.lines:
+            po_index, po_line = _match_po_line(line, po["lines"], used_lines)
+            used_lines.add(po_index)
+            line_no = _line_number(po_line, po_index)
+            current_by_line[line_no] = current_by_line.get(line_no, 0) + line.qty
+        cumulative_lines = []
+        for po_index, po_line in enumerate(po["lines"]):
+            line_no = _line_number(po_line, po_index)
+            previous = prior_by_line.get(line_no, 0)
+            current = current_by_line.get(line_no, 0)
+            cumulative = previous + current
+            limit = po_line["qty"] * (1 + policy.cumulative_overrun_tolerance_pct / 100)
+            cumulative_lines.append({"line_no": line_no, "description": po_line["description"], "previous": previous, "current": current, "cumulative": cumulative, "ordered": po_line["qty"], "overrun_pct": ((cumulative / po_line["qty"] - 1) * 100) if po_line["qty"] else 0, "within_limit": cumulative <= limit})
+        billed = sum(item["cumulative"] for item in cumulative_lines) if cumulative_lines else ledger_qty
         limit = ordered * (1 + policy.cumulative_overrun_tolerance_pct / 100)
-        status = "pass" if billed <= limit else "fail"
-        checks.append(_check("CUMULATIVE_PO", status, f"Billed {billed:,.0f} of {ordered:,.0f} units ordered on {po['po_number']} ({((billed / ordered - 1) * 100):+.1f}%)."))
+        status = "pass" if cumulative_lines and all(item["within_limit"] for item in cumulative_lines) and billed <= limit else "fail"
+        detail = "; ".join(f"line {item['line_no']}: {item['previous']:,.0f} prior + {item['current']:,.0f} current = {item['cumulative']:,.0f}/{item['ordered']:,.0f}" for item in cumulative_lines)
+        checks.append(_check("CUMULATIVE_PO", status, f"{detail} on {po['po_number']}." if detail else f"No invoice lines could be matched to {po['po_number']}.", expected={"po_number": po["po_number"], "ordered": ordered, "lines": cumulative_lines}, actual={"billed": billed}, refs=["EV-01"]))
 
-    duplicate_status = "needs_review" if prior_fingerprint else "pass"
-    duplicate_message = "Fingerprint matches a prior invoice." if prior_fingerprint else "No duplicate found in the available invoice database; this is not a global duplicate-free guarantee."
-    checks.append(_check("DUPLICATE_CHECK", duplicate_status, duplicate_message))
+    match = duplicate_match or ({"match_type": "confirmed", "invoice_number": "prior invoice"} if prior_fingerprint else None)
+    duplicate_status = "fail" if match and match.get("match_type") == "confirmed" else ("needs_review" if match else "pass")
+    duplicate_message = (f"Confirmed duplicate of {match['invoice_number']}." if duplicate_status == "fail" else f"Potential duplicate; similar prior invoice {match['invoice_number']} requires review." if match else "No duplicate found in the available invoice database; this is not a global duplicate-free guarantee.")
+    checks.append(_check("DUPLICATE_CHECK", duplicate_status, duplicate_message, expected=match, refs=["EV-DUP-01"] if match else []))
 
+    bank_expected = None
+    bank_actual = None
     if not vendor:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because the vendor is not in vendor master."
     elif not invoice.bank_account_last4 or not invoice.bank_ifsc:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because the invoice is missing account or IFSC data."
+        bank_expected = {"account_last4": _masked_account(vendor.get("bank_account_last4")), "ifsc": vendor.get("bank_ifsc")}
+        bank_actual = {"account_last4": _masked_account(invoice.bank_account_last4), "ifsc": invoice.bank_ifsc}
     else:
-        bank_status = "pass" if invoice.bank_account_last4 == vendor.get("bank_account_last4") and invoice.bank_ifsc == vendor.get("bank_ifsc") else "fail"
-        bank_message = "Bank details match vendor master." if bank_status == "pass" else "Bank details differ from vendor master."
-    checks.append(_check("BANK_DETAILS", bank_status, bank_message))
+        account_match = invoice.bank_account_last4 == vendor.get("bank_account_last4")
+        ifsc_match = invoice.bank_ifsc == vendor.get("bank_ifsc")
+        bank_status = "pass" if account_match and ifsc_match else "fail"
+        mismatches = []
+        if not account_match: mismatches.append(f"account {_masked_account(invoice.bank_account_last4)} vs vendor master {_masked_account(vendor.get('bank_account_last4'))}")
+        if not ifsc_match: mismatches.append(f"IFSC {invoice.bank_ifsc or '[missing]'} vs vendor master {vendor.get('bank_ifsc') or '[missing]'}")
+        bank_message = "Bank details match vendor master." if bank_status == "pass" else "Bank details differ from vendor master: " + "; ".join(mismatches) + "."
+        bank_expected = {"account_last4": _masked_account(vendor.get("bank_account_last4")), "ifsc": vendor.get("bank_ifsc")}
+        bank_actual = {"account_last4": _masked_account(invoice.bank_account_last4), "ifsc": invoice.bank_ifsc}
+    checks.append(_check("BANK_DETAILS", bank_status, bank_message, expected=bank_expected, actual=bank_actual, refs=["EV-BANK-01"] if vendor else []))
     return checks
