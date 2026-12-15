@@ -53,7 +53,7 @@ export function Dropzone({ onFile, busy = false }: { onFile: (file: File) => voi
   </div>;
 }
 
-const sampleOutcome: Record<string, string> = { happy: 'APPROVE', split_overrun: 'HOLD', duplicate_scanned: 'REJECT', tax_inclusive: 'APPROVE_WITH_NOTE' };
+const sampleOutcome: Record<string, string> = { happy: 'APPROVE', potential_duplicate: 'HOLD', split_overrun: 'HOLD', duplicate_scanned: 'REJECT', tax_inclusive: 'APPROVE_WITH_NOTE' };
 
 export function SampleList({ samples }: { samples: Sample[] }) {
   const router = useRouter();

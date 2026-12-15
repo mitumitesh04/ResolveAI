@@ -16,8 +16,11 @@ def reset_seed():
  """);
  from app.data import DUPLICATE_HISTORY, LEDGER_HISTORY, VENDORS, PURCHASE_ORDERS, samples, po_for
  for v in VENDORS: c.execute("INSERT INTO vendors VALUES (?,?,?,?,?,?,?,?)",(v['id'],v['name'],v['gstin'],v['state_code'],'',v['bank_account_last4'],v['bank_ifsc'],int(v['approved'])))
+ seeded_po_numbers = {p['po_number'] for p in PURCHASE_ORDERS}
  for s in samples():
-  v=next(v for v in VENDORS if v['gstin']==s['invoice'].vendor_gstin); p=po_for(s['id']); c.execute("INSERT INTO purchase_orders VALUES (?,?,?,?,?,?,?,?)",(p['po_number'],p['po_number'],v['id'],'2026-12-01','open','INR',json.dumps(p['lines']),json.dumps([])))
+  v=next(v for v in VENDORS if v['gstin']==s['invoice'].vendor_gstin); p=po_for(s['id'])
+  if p['po_number'] in seeded_po_numbers: continue
+  c.execute("INSERT INTO purchase_orders VALUES (?,?,?,?,?,?,?,?)",(p['po_number'],p['po_number'],v['id'],'2026-12-01','open','INR',json.dumps(p['lines']),json.dumps([])))
  for p in PURCHASE_ORDERS:
   c.execute("INSERT INTO purchase_orders VALUES (?,?,?,?,?,?,?,?)",(p['po_number'],p['po_number'],p['vendor_id'],'2026-12-02','open','INR',json.dumps(p['lines']),json.dumps([])))
   for prior in p.get('prior_billing', []):

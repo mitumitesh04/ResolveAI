@@ -1,7 +1,9 @@
+import asyncio
+import uuid
 import pytest
 
-from app.data import VENDORS
-from app.main import po_for_invoice
+from app.data import VENDORS, po_for, samples
+from app.main import EVENTS, RUNS, duplicate_history_for, ledger_for_po, po_for_invoice, process_invoice
 from app.pipeline.fallback import investigate
 from app.extraction import ProviderError, _call_groq_once, _validate_invoice
 from app.pipeline.decide import decide
@@ -110,3 +112,51 @@ def test_orbital_risk_invoice_keeps_arithmetic_primary_and_bank_passing():
     assert decision["deciding_rule"] == "R4_INVALID_ARITHMETIC"
     assert decision["root_cause"] == "INVALID_ARITHMETIC"
     assert "R1_BANK_MISMATCH" not in decision["deciding_rule"]
+
+
+def test_seeded_happy_potential_and_exact_duplicate_outcomes():
+    expected = {"happy": "APPROVE", "potential_duplicate": "HOLD", "duplicate_scanned": "REJECT"}
+    for sample_id, verdict in expected.items():
+        invoice = next(item["invoice"] for item in samples() if item["id"] == sample_id)
+        vendor = next(item for item in VENDORS if item["gstin"] == invoice.vendor_gstin)
+        po = po_for(sample_id)
+        ledger = ledger_for_po(po["po_number"])
+        match = duplicate_history_for(invoice)
+        checks = run_checks(invoice, vendor, po, ledger_lines=ledger, duplicate_match=match)
+        conclusion = investigate(checks, invoice, po, ledger_lines=ledger, duplicate_match=match) if any(check.status != "pass" for check in checks) else None
+        decision = decide(invoice.model_dump(), [check.model_dump() for check in checks], conclusion, Policy())
+        assert decision["verdict"] == verdict
+        if sample_id == "potential_duplicate":
+            assert match["match_type"] == "potential"
+        if sample_id == "duplicate_scanned":
+            assert match["match_type"] == "confirmed"
+
+
+def test_kaveri_split_ledger_aggregates_repeated_history_rows():
+    invoice = next(item["invoice"] for item in samples() if item["id"] == "split_overrun")
+    po = po_for("split_overrun")
+    ledger = ledger_for_po(po["po_number"])
+    cumulative = next(check for check in run_checks(invoice, VENDORS[1], po, ledger_lines=ledger, policy=Policy()) if check.code == "CUMULATIVE_PO")
+
+    assert cumulative.expected["lines"][0]["previous"] == 40000
+    assert cumulative.expected["lines"][0]["current"] == 16000
+    assert cumulative.expected["lines"][0]["cumulative"] == 56000
+    assert cumulative.expected["lines"][0]["overrun_pct"] == pytest.approx(12)
+    assert cumulative.status == "needs_review"
+
+
+def test_seeded_run_workflow_decisions_are_consistent_end_to_end():
+    expected = {"happy": "APPROVE", "potential_duplicate": "HOLD", "duplicate_scanned": "REJECT", "split_overrun": "HOLD", "tax_inclusive": "APPROVE_WITH_NOTE"}
+    for sample_id, verdict in expected.items():
+        run_id = str(uuid.uuid4())
+        RUNS[run_id] = {"id": run_id, "sample_id": sample_id, "status": "running"}
+        EVENTS[run_id] = []
+        sample = next(item for item in samples() if item["id"] == sample_id)
+        asyncio.run(process_invoice(run_id, sample["invoice"], sample_id))
+        run = RUNS[run_id]
+        assert run["decision"]["verdict"] == verdict
+        assert run["decision"]["primary_reason"]
+        if sample_id == "split_overrun":
+            cumulative = next(check for check in run["checks"] if check["code"] == "CUMULATIVE_PO")
+            assert cumulative["actual"]["billed"] == 56000
+            assert "56,000" in cumulative["message"]

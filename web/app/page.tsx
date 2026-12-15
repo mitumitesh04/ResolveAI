@@ -64,7 +64,7 @@ export default function Home() {
       </section>
 
       <section id="samples" className="section">
-        <div className="section-head"><div><h2>Run a sample invoice</h2><p className="muted">Four scenarios that show how ResolveAI handles exceptions.</p></div></div>
+        <div className="section-head"><div><h2>Run a sample invoice</h2><p className="muted">Five scenarios that show how ResolveAI handles exceptions.</p></div></div>
         <SampleList samples={samples} />
       </section>
       <section className="section"><div className="principles">

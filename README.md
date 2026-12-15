@@ -14,7 +14,7 @@ The core principle is simple: **code checks, the agent investigates, and policy 
 - Apply configurable line-price and cumulative-overrun tolerances when supplied through backend environment variables.
 - Use explicit validation states: pass, fail, needs review, not evaluated and not applicable.
 - Show evidence, investigation events, final decision and recommended action.
-- Include four seeded scenarios and sample invoice PDFs.
+- Include five seeded run scenarios and four supplied sample invoice PDFs.
 - Provide run history, replayable event streams, dashboard summaries and sample-only counterfactual previews.
 - Reset the SQLite seed data whenever the API process starts.
 

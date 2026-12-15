@@ -176,7 +176,10 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
         conclusion = investigate(checks, invoice, purchase_order, ledger_qty, prior, ledger_lines=stored_ledger, duplicate_match=duplicate_match)
         conclusion["evidence"] = conclusion.get("evidence") or ([{"evidence_id": "EV-01", "field_path": "data.lines", "value": stored_ledger}] if purchase_order else [])
         emit(run_id, "investigate", "agent_step", {"kind": "tool_call", "tool": "get_po_ledger", "purpose": "Check prior billing against the purchase order."})
-        line_summary = "; ".join(f"line {item['line_no']}: {item['qty']:,.0f} prior" for item in stored_ledger) or "no prior line billing"
+        prior_by_line = {}
+        for item in stored_ledger:
+            prior_by_line[item["line_no"]] = prior_by_line.get(item["line_no"], 0) + float(item.get("qty", 0))
+        line_summary = "; ".join(f"line {line_no}: {qty:,.0f} prior" for line_no, qty in sorted(prior_by_line.items())) or "no prior line billing"
         emit(run_id, "investigate", "agent_step", {"kind": "tool_result", "tool": "get_po_ledger", "evidence_id": "EV-01", "summary": f"{purchase_order['po_number']}: {line_summary}."})
         emit(run_id, "investigate", "agent_step", {"kind": "conclusion", **conclusion})
         validation = validate(conclusion, run["evidence"])
@@ -233,7 +236,8 @@ def get_samples():
 def sample_file(sample_id: str):
     if sample_id not in {item["id"] for item in samples()}:
         raise HTTPException(404, "Unknown sample")
-    path = Path(__file__).resolve().parents[2] / "data" / "invoices" / f"{sample_id}.pdf"
+    sample = next(item for item in samples() if item["id"] == sample_id)
+    path = Path(__file__).resolve().parents[2] / "data" / "invoices" / sample.get("pdf_file", f"{sample_id}.pdf")
     if not path.exists():
         raise HTTPException(404, "Sample PDF is not available in the repository.")
     return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{path.name}"'})

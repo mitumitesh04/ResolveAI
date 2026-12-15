@@ -169,7 +169,10 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         checks.append(_check("CUMULATIVE_PO", "not_applicable", "Cumulative PO billing was not evaluated because no purchase order is available."))
     else:
         ordered = sum(line["qty"] for line in po["lines"])
-        prior_by_line = {_line_number(line, index): float(line.get("qty", line.get("qty_billed", 0))) for index, line in enumerate(ledger_lines or [])}
+        prior_by_line = {}
+        for index, line in enumerate(ledger_lines or []):
+            line_no = _line_number(line, index)
+            prior_by_line[line_no] = prior_by_line.get(line_no, 0) + float(line.get("qty", line.get("qty_billed", 0)))
         if ledger_lines is None:
             prior_by_line = {1: float(ledger_qty)}
         used_lines = set()
