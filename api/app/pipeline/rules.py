@@ -21,7 +21,11 @@ def _match_po_line(invoice_line, po_lines, used=None):
     candidates = [(index, item) for index, item in enumerate(po_lines) if index not in used]
     if not candidates:
         candidates = list(enumerate(po_lines))
-    return max(candidates, key=lambda pair: len(set(pair[1]["description"].lower().split()) & set(invoice_line.description.lower().split())))
+    invoice_tokens = set((invoice_line.description or "").lower().split())
+    scored = [(index, item, len(set(item.get("description", "").lower().split()) & invoice_tokens)) for index, item in candidates]
+    best_score = max(score for _, _, score in scored)
+    best = [(index, item) for index, item, score in scored if score == best_score]
+    return best[0][0], best[0][1], best_score, best_score == 0 or len(best) > 1
 
 
 def _masked_account(value):
@@ -34,14 +38,29 @@ def _masked_account(value):
 def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, ledger_qty: float = 0, prior_fingerprint: bool = False, policy: Policy | None = None, ledger_lines: list[dict] | None = None, duplicate_match: dict | None = None):
     policy = policy or Policy()
     checks = []
-    critical = [invoice.total, invoice.invoice_number, invoice.vendor_gstin]
-    confidence_status = "fail" if any(value is None for value in critical) else ("needs_review" if any(invoice.field_confidence.get(key, 1) < .7 for key in ("total", "invoice_number", "vendor_gstin")) else "pass")
-    checks.append(_check("EXTRACTION_CONFIDENCE", confidence_status, "Critical invoice fields are present and sufficiently confident." if confidence_status == "pass" else "One or more critical invoice fields need review."))
-    checks.append(_check("VENDOR_MATCH", "pass" if vendor else "fail", "Vendor matched by GSTIN." if vendor else "Vendor not found in vendor master."))
+    required_fields = {"invoice_number": invoice.invoice_number, "invoice_date": invoice.invoice_date, "vendor_name": invoice.vendor_name, "vendor_gstin": invoice.vendor_gstin, "total": invoice.total}
+    missing_fields = [name for name, value in required_fields.items() if value is None or value == ""]
+    uncertain_fields = [name for name in required_fields if name not in missing_fields and invoice.field_confidence.get(name, 1) < .7]
+    confidence_status = "needs_review" if missing_fields or uncertain_fields else "pass"
+    confidence_message = "Critical invoice fields are present and sufficiently confident."
+    if missing_fields:
+        confidence_message = f"Missing required invoice fields: {', '.join(missing_fields)}. Extraction cannot be completed until these fields are verified."
+    elif uncertain_fields:
+        confidence_message = f"Low-confidence invoice fields require review: {', '.join(uncertain_fields)}."
+    checks.append(_check("EXTRACTION_CONFIDENCE", confidence_status, confidence_message, expected={"required_fields": list(required_fields), "confidence_threshold": .7}, actual={"missing_fields": missing_fields, "uncertain_fields": uncertain_fields}))
+    if not invoice.vendor_gstin:
+        vendor_status = "needs_review"
+        vendor_message = "Vendor matching was not evaluated because the vendor GSTIN is missing. Provide the vendor GSTIN or vendor master identifier."
+    else:
+        vendor_status = "pass" if vendor else "fail"
+        vendor_message = "Vendor matched by GSTIN." if vendor else "Vendor not found in vendor master."
+    checks.append(_check("VENDOR_MATCH", vendor_status, vendor_message))
     approved = bool(vendor and vendor.get("approved", True))
     vendor_status = "pass" if approved else ("not_evaluated" if not vendor else "fail")
     checks.append(_check("VENDOR_APPROVED", vendor_status, "Vendor is approved." if approved else "Vendor approval was not evaluated because the vendor is missing from vendor master." if not vendor else "Vendor is not approved in vendor master."))
-    checks.append(_check("PO_FOUND", "pass" if po else "fail", f"Matched {po['po_number']}." if po else "No purchase order was linked to this invoice."))
+    po_status = "pass" if po else ("needs_review" if not invoice.po_reference else "fail")
+    po_message = f"Matched {po['po_number']}." if po else ("PO matching was not evaluated because the invoice has no PO reference. Provide a PO number or supporting procurement evidence." if not invoice.po_reference else "The extracted PO reference did not match a purchase order in the ledger.")
+    checks.append(_check("PO_FOUND", po_status, po_message))
 
     if not po:
         line_status = "not_evaluated"
@@ -49,53 +68,81 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
     else:
         line_fail = False
         line_warn = False
+        tolerance_missing = False
+        inclusive_variance = False
         used_lines = set()
+        ambiguous = False
         for line in invoice.lines:
-            po_index, po_line = _match_po_line(line, po["lines"], used_lines)
+            po_index, po_line, score, is_ambiguous = _match_po_line(line, po["lines"], used_lines)
             used_lines.add(po_index)
+            if is_ambiguous or line.qty is None or line.unit_price is None or not line.description:
+                ambiguous = True
+                continue
             variance = abs(line.unit_price - po_line["unit_price"]) / po_line["unit_price"] * 100
             inclusive_price = invoice.tax_inclusive_flag and isclose(line.unit_price, po_line["unit_price"] * 1.18, abs_tol=1)
             if line.qty > po_line["qty"]:
                 line_fail = True
-            elif variance > policy.line_price_tolerance_pct and not inclusive_price:
+            elif not inclusive_price and policy.line_price_tolerance_pct is None and variance > 0:
+                line_warn = True
+                tolerance_missing = True
+            elif variance > (policy.line_price_tolerance_pct or 0) and not inclusive_price:
                 line_fail = True
             elif inclusive_price or variance > 0:
                 line_warn = True
-        line_status = "fail" if line_fail else ("needs_review" if line_warn else "pass")
-        line_message = "One or more invoice lines exceed PO quantity or price tolerance." if line_fail else "Invoice lines match PO quantities and prices."
-    checks.append(_check("LINE_MATCH", line_status, line_message))
+                inclusive_variance = inclusive_variance or bool(inclusive_price)
+        line_status = "fail" if line_fail else ("needs_review" if line_warn or ambiguous else "pass")
+        line_message = "One or more invoice lines exceed the configured price tolerance." if line_fail else ("One or more invoice lines could not be confidently mapped to an individual PO line; manual verification is required." if ambiguous else ("A line-price variance was found, but no tolerance is configured; manual approval is required." if tolerance_missing else ("Tax-inclusive line pricing requires review against the tax presentation." if inclusive_variance else (f"Invoice lines match within the configured {policy.line_price_tolerance_pct:g}% price tolerance." if policy.line_price_tolerance_pct is not None else "Invoice lines match the PO exactly."))))
+    checks.append(_check("LINE_MATCH", line_status, line_message, expected={"line_price_tolerance_pct": policy.line_price_tolerance_pct, "mapping": "description overlap; ambiguous matches require review"} if po else None, refs=["EV-PO-01"] if line_status == "needs_review" else []))
 
-    cgst = invoice.cgst or 0
-    sgst = invoice.sgst or 0
-    igst = invoice.igst or 0
-    arithmetic = sum(line.amount for line in invoice.lines) + cgst + sgst + igst
-    arithmetic_status = "pass" if isclose(arithmetic, invoice.total, abs_tol=1) else "fail"
-    checks.append(_check("TOTAL_ARITHMETIC", arithmetic_status, f"Lines and taxes total ₹{arithmetic:,.2f}; invoice total is ₹{invoice.total:,.2f}."))
+    missing_arithmetic = []
+    if invoice.total is None: missing_arithmetic.append("total")
+    if any(line.amount is None for line in invoice.lines): missing_arithmetic.append("line amounts")
+    if invoice.total_tax is None and any(value is None for value in (invoice.cgst, invoice.sgst, invoice.igst)): missing_arithmetic.append("tax breakup")
+    if missing_arithmetic:
+        arithmetic_status = "needs_review"
+        arithmetic_message = f"Total arithmetic was not evaluated because extracted data is missing: {', '.join(missing_arithmetic)}."
+        arithmetic_expected = {"required": ["line amounts", "CGST", "SGST", "IGST", "total"]}
+        arithmetic_actual = {"missing": missing_arithmetic}
+    else:
+        tax_for_arithmetic = invoice.total_tax if invoice.total_tax is not None else invoice.cgst + invoice.sgst + invoice.igst
+        arithmetic = sum(line.amount for line in invoice.lines) + tax_for_arithmetic
+        arithmetic_status = "pass" if isclose(arithmetic, invoice.total, abs_tol=1) else "fail"
+        arithmetic_message = f"Lines and taxes total ₹{arithmetic:,.2f}; invoice total is ₹{invoice.total:,.2f}."
+        arithmetic_expected = {"total": invoice.total}
+        arithmetic_actual = {"calculated_total": arithmetic}
+    checks.append(_check("TOTAL_ARITHMETIC", arithmetic_status, arithmetic_message, expected=arithmetic_expected, actual=arithmetic_actual))
 
+    cgst = invoice.cgst if invoice.cgst is not None else 0
+    sgst = invoice.sgst if invoice.sgst is not None else 0
+    igst = invoice.igst if invoice.igst is not None else 0
     supplier_state = _state_code(invoice.vendor_gstin) or (vendor or {}).get("state_code")
     buyer_state = invoice.place_of_supply_state_code or _state_code(invoice.buyer_gstin)
     same_state = supplier_state and buyer_state and supplier_state == buyer_state
-    inclusive_total = invoice.taxable_value * 1.18
+    inclusive_total = invoice.taxable_value * 1.18 if invoice.taxable_value is not None else None
     tax_fields = [invoice.cgst, invoice.sgst, invoice.igst]
     tax_components_present = invoice.tax_breakup_present is True or any(value is not None for value in tax_fields) or invoice.total_tax is not None
-    component_total = cgst + sgst + igst
+    tax_values_missing = [name for name, value in (("CGST", invoice.cgst), ("SGST", invoice.sgst), ("IGST", invoice.igst)) if value is None]
+    component_total = sum(value for value in (invoice.cgst, invoice.sgst, invoice.igst) if value is not None)
     tax_total = invoice.total_tax if invoice.total_tax is not None else component_total
-    tax_breakup_ok = isclose(tax_total, component_total, abs_tol=1)
-    if tax_components_present and not tax_breakup_ok:
+    tax_breakup_ok = not tax_values_missing and (invoice.total_tax is None or isclose(tax_total, component_total, abs_tol=1))
+    if tax_components_present and tax_values_missing:
+        gst_status = "needs_review"
+        gst_message = f"Tax breakup was indicated, but these components were not extracted: {', '.join(tax_values_missing)}."
+    elif tax_components_present and not tax_breakup_ok:
         gst_status = "fail"
         gst_message = "Extracted tax components do not add up to the extracted total tax."
-    elif invoice.tax_inclusive_flag and invoice.tax_breakup_present is not True and (isclose(invoice.total, inclusive_total, abs_tol=1) or isclose(invoice.total, invoice.taxable_value, abs_tol=1)):
+    elif invoice.tax_inclusive_flag and invoice.tax_breakup_present is not True and invoice.total is not None and inclusive_total is not None and (isclose(invoice.total, inclusive_total, abs_tol=1) or isclose(invoice.total, invoice.taxable_value, abs_tol=1)):
         gst_status = "needs_review"
         gst_message = "Tax-inclusive total is plausible, but the invoice does not show a separate tax breakup."
     elif not tax_components_present:
         gst_status = "needs_review"
         gst_message = "Tax fields were not extracted; GST applicability cannot be verified."
-    elif same_state:
-        gst_ok = invoice.cgst is not None and invoice.sgst is not None and isclose(cgst, invoice.taxable_value * .09, abs_tol=1) and isclose(sgst, invoice.taxable_value * .09, abs_tol=1) and igst == 0
+    elif same_state and invoice.taxable_value is not None:
+        gst_ok = invoice.cgst is not None and invoice.sgst is not None and isclose(invoice.cgst, invoice.taxable_value * .09, abs_tol=1) and isclose(invoice.sgst, invoice.taxable_value * .09, abs_tol=1) and invoice.igst == 0
         gst_status = "pass" if gst_ok else "fail"
         gst_message = "CGST and SGST match the same-state supply." if gst_ok else "Same-state supply requires matching CGST and SGST with no IGST."
-    elif supplier_state and buyer_state:
-        gst_ok = invoice.igst is not None and isclose(igst, invoice.taxable_value * .18, abs_tol=1) and cgst == 0 and sgst == 0
+    elif supplier_state and buyer_state and invoice.taxable_value is not None:
+        gst_ok = invoice.igst is not None and isclose(invoice.igst, invoice.taxable_value * .18, abs_tol=1) and invoice.cgst == 0 and invoice.sgst == 0
         gst_status = "pass" if gst_ok else "fail"
         gst_message = "IGST matches the interstate supply." if gst_ok else "Interstate supply requires matching IGST with no CGST or SGST."
     else:
@@ -113,23 +160,29 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         used_lines = set()
         current_by_line = {}
         for line in invoice.lines:
-            po_index, po_line = _match_po_line(line, po["lines"], used_lines)
+            po_index, po_line, _, is_ambiguous = _match_po_line(line, po["lines"], used_lines)
             used_lines.add(po_index)
             line_no = _line_number(po_line, po_index)
-            current_by_line[line_no] = current_by_line.get(line_no, 0) + line.qty
+            if not is_ambiguous and line.qty is not None:
+                current_by_line[line_no] = current_by_line.get(line_no, 0) + line.qty
         cumulative_lines = []
         for po_index, po_line in enumerate(po["lines"]):
             line_no = _line_number(po_line, po_index)
             previous = prior_by_line.get(line_no, 0)
             current = current_by_line.get(line_no, 0)
             cumulative = previous + current
-            limit = po_line["qty"] * (1 + policy.cumulative_overrun_tolerance_pct / 100)
+            configured_overrun = policy.cumulative_overrun_tolerance_pct or 0
+            limit = po_line["qty"] * (1 + configured_overrun / 100)
             cumulative_lines.append({"line_no": line_no, "description": po_line["description"], "previous": previous, "current": current, "cumulative": cumulative, "ordered": po_line["qty"], "overrun_pct": ((cumulative / po_line["qty"] - 1) * 100) if po_line["qty"] else 0, "within_limit": cumulative <= limit})
         billed = sum(item["cumulative"] for item in cumulative_lines) if cumulative_lines else ledger_qty
-        limit = ordered * (1 + policy.cumulative_overrun_tolerance_pct / 100)
-        status = "pass" if cumulative_lines and all(item["within_limit"] for item in cumulative_lines) and billed <= limit else "fail"
+        configured_overrun = policy.cumulative_overrun_tolerance_pct or 0
+        limit = ordered * (1 + configured_overrun / 100)
+        uncertain_mapping = any(line.qty is None or not line.description or _match_po_line(line, po["lines"], set())[3] for line in invoice.lines)
+        tolerance_missing = policy.cumulative_overrun_tolerance_pct is None and any(item["cumulative"] > item["ordered"] for item in cumulative_lines)
+        status = "needs_review" if uncertain_mapping or tolerance_missing else ("pass" if cumulative_lines and all(item["within_limit"] for item in cumulative_lines) and billed <= limit else "fail")
         detail = "; ".join(f"line {item['line_no']}: {item['previous']:,.0f} prior + {item['current']:,.0f} current = {item['cumulative']:,.0f}/{item['ordered']:,.0f}" for item in cumulative_lines)
-        checks.append(_check("CUMULATIVE_PO", status, f"{detail} on {po['po_number']}." if detail else f"No invoice lines could be matched to {po['po_number']}.", expected={"po_number": po["po_number"], "ordered": ordered, "lines": cumulative_lines}, actual={"billed": billed}, refs=["EV-01"]))
+        cumulative_message = f"Cumulative PO billing needs manual line mapping review before it can be approved. {detail}" if uncertain_mapping else (f"Cumulative billing exceeds the PO and no overrun tolerance is configured; manual approval is required. {detail}" if tolerance_missing else (f"{detail} on {po['po_number']} within the configured {policy.cumulative_overrun_tolerance_pct:g}% overrun tolerance." if detail and policy.cumulative_overrun_tolerance_pct is not None else (f"{detail} on {po['po_number']}." if detail else f"No invoice lines could be matched to {po['po_number']}.")))
+        checks.append(_check("CUMULATIVE_PO", status, cumulative_message, expected={"po_number": po["po_number"], "ordered": ordered, "overrun_tolerance_pct": policy.cumulative_overrun_tolerance_pct, "lines": cumulative_lines}, actual={"billed": billed}, refs=["EV-01"]))
 
     match = duplicate_match or ({"match_type": "confirmed", "invoice_number": "prior invoice"} if prior_fingerprint else None)
     duplicate_status = "fail" if match and match.get("match_type") == "confirmed" else ("needs_review" if match else "pass")

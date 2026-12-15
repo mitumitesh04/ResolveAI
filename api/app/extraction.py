@@ -67,6 +67,7 @@ def _prompt(filename: str) -> str:
 Use null for a field that is not present or could not be extracted. Do not invent values.
 Extract CGST, SGST, IGST, total_tax and tax_breakup_present separately.
 Set tax_breakup_present to true only when the PDF explicitly contains a tax breakup.
+If a tax type is explicitly shown as zero or not applicable, return 0; if it cannot be determined, return null.
 Required JSON schema:
 {schema}
 Source filename: {filename}
@@ -152,6 +153,16 @@ def _pdf_text(content: bytes) -> str:
         return "\n\n".join(page.get_text() for page in document).strip()
     except Exception as exc:
         raise ProviderError("groq", 400, "malformed_request", f"Could not read PDF text for Groq fallback: {exc}", False) from exc
+
+
+def pdf_has_text_layer(content: bytes) -> bool:
+    """Detect selectable PDF text; this does not perform OCR."""
+    try:
+        import fitz
+        document = fitz.open(stream=content, filetype="pdf")
+        return any(page.get_text().strip() for page in document)
+    except Exception:
+        return False
 
 
 def _call_groq_once(content: bytes, filename: str) -> ExtractedInvoice:

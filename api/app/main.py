@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.data import VENDORS, po_for, samples
 from app.db import connect, reset_seed
-from app.extraction import ExtractionError, extract_pdf
+from app.extraction import ExtractionError, extract_pdf, pdf_has_text_layer
 from app.pipeline.decide import decide
 from app.pipeline.fallback import investigate
 from app.pipeline.rules import run_checks
@@ -43,6 +43,10 @@ def emit(run_id: str, stage: str, event_type: str, payload: dict) -> dict:
 
 def vendor_for(invoice):
     return next((vendor for vendor in VENDORS if vendor["gstin"] == invoice.vendor_gstin), None)
+
+
+def configured_policy() -> Policy:
+    return Policy(line_price_tolerance_pct=settings.line_price_tolerance_pct, cumulative_overrun_tolerance_pct=settings.cumulative_overrun_tolerance_pct)
 
 
 def po_for_invoice(invoice):
@@ -147,7 +151,7 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     emit(run_id, "extract", "stage_completed", {"duration_ms": 20})
     emit(run_id, "match", "stage_started", {})
     emit(run_id, "match", "stage_completed", {"vendor": vendor["name"] if vendor else None, "po": purchase_order["po_number"] if purchase_order else None, "po_match_method": "explicit" if purchase_order else "not_found", "duration_ms": 1})
-    checks = run_checks(invoice, vendor, purchase_order, ledger_qty, prior, ledger_lines=stored_ledger, duplicate_match=duplicate_match)
+    checks = run_checks(invoice, vendor, purchase_order, ledger_qty, prior, configured_policy(), ledger_lines=stored_ledger, duplicate_match=duplicate_match)
     run["checks"] = [check.model_dump() for check in checks]
     for check in checks:
         emit(run_id, "checks", "check_result", check.model_dump())
@@ -158,6 +162,8 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
         run["evidence"].append({"evidence_id": "EV-DUP-01", "source": "Invoice history", "data": duplicate_match})
     if vendor:
         run["evidence"].append({"evidence_id": "EV-BANK-01", "source": "Vendor master comparison", "data": {"expected_account_last4": f"••••{vendor.get('bank_account_last4', '')[-4:]}", "actual_account_last4": f"••••{(invoice.bank_account_last4 or '')[-4:]}", "expected_ifsc": vendor.get("bank_ifsc"), "actual_ifsc": invoice.bank_ifsc}})
+    if any("EV-PO-01" in check.evidence_refs for check in checks):
+        run["evidence"].append({"evidence_id": "EV-PO-01", "source": "PO line mapping", "data": {"po_number": purchase_order["po_number"] if purchase_order else None, "invoice_lines": [line.model_dump() for line in invoice.lines], "po_lines": purchase_order["lines"] if purchase_order else []}})
     if all(check.status == "pass" for check in checks):
         conclusion = None
         emit(run_id, "investigate", "investigation_skipped", {"reason": "All checks passed"})
@@ -175,7 +181,7 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
         validation = validate(conclusion, run["evidence"])
         conclusion["validated"] = validation["passed"]
         emit(run_id, "investigate", "validation_result", validation)
-    decision = decide(invoice.model_dump(), run["checks"], conclusion, Policy())
+    decision = decide(invoice.model_dump(), run["checks"], conclusion, configured_policy())
     if conclusion:
         conclusion["root_cause"] = decision["root_cause"]
     action = {"title": action_title(decision, conclusion), "body": action_body(decision, invoice, conclusion)}
@@ -202,7 +208,7 @@ async def fail_upload(run_id: str, message: str, error_payload: dict | None = No
 
 async def process_upload(run_id: str, content: bytes, filename: str) -> None:
     emit(run_id, "ingest", "stage_started", {"filename": filename})
-    emit(run_id, "ingest", "ingested", {"pages": 1, "filename": filename, "sha256": hashlib.sha256(content).hexdigest()})
+    emit(run_id, "ingest", "ingested", {"pages": 1, "filename": filename, "has_text_layer": pdf_has_text_layer(content), "sha256": hashlib.sha256(content).hexdigest()})
     emit(run_id, "ingest", "stage_completed", {"duration_ms": 1})
     try:
         invoice, source, _ = await extract_pdf(content, filename)
@@ -228,7 +234,7 @@ def sample_file(sample_id: str):
         raise HTTPException(404, "Unknown sample")
     path = Path(__file__).resolve().parents[2] / "data" / "invoices" / f"{sample_id}.pdf"
     if not path.exists():
-        raise HTTPException(404, "Sample PDF not found; run data/generate_invoices.py")
+        raise HTTPException(404, "Sample PDF is not available in the repository.")
     return FileResponse(path, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{path.name}"'})
 
 
@@ -330,7 +336,7 @@ def counterfactual(run_id: str, body: Counterfactual):
     sample = next((item for item in samples() if item["id"] == run.get("sample_id")), None)
     if not sample:
         raise HTTPException(400, "Counterfactual preview is available for sample runs only")
-    policy = Policy(**{**Policy().model_dump(), **body.policy_overrides})
+    policy = Policy(**{**configured_policy().model_dump(), **body.policy_overrides})
     invoice = sample["invoice"]
     preview_po = po_for(sample["id"])
     preview_ledger = ledger_for_po(preview_po["po_number"]) if preview_po else []

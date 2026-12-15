@@ -10,6 +10,8 @@ The core principle is simple: **code checks, the agent investigates, and policy 
 - Extract invoice, vendor, PO, line-item, GST and bank fields with Gemini.
 - Fall back to Groq, then an exact-file local cache when extraction providers are unavailable.
 - Run deterministic checks for vendor, PO, line matching, arithmetic, GST, duplicates, cumulative billing and bank details.
+- Handle missing or low-confidence invoice fields as review states instead of inventing values, and flag ambiguous bundled line mappings for manual review.
+- Apply configurable line-price and cumulative-overrun tolerances when supplied through backend environment variables.
 - Use explicit validation states: pass, fail, needs review, not evaluated and not applicable.
 - Show evidence, investigation events, final decision and recommended action.
 - Include four seeded scenarios and sample invoice PDFs.
@@ -61,7 +63,7 @@ Runtime-only files such as the SQLite database, uploaded PDFs, provider cache, e
 
 - Backend: Python, FastAPI, Pydantic, SQLite, Uvicorn
 - Extraction: Gemini primary, Groq fallback, local exact-file cache
-- PDF handling: PyMuPDF at runtime, ReportLab for generated fallback PDFs
+- PDF handling: PyMuPDF for text-layer detection and Groq fallback input
 - Frontend: Next.js 14, React 18, TypeScript, Lucide icons
 - Tests: pytest, with no network calls required
 
@@ -117,6 +119,8 @@ Backend variables:
 | `AGENT_MODE` | Agent mode, normally `fallback` for this application |
 | `EXTRACTION_PROMPT_VERSION` | Extraction prompt version marker |
 | `FRONTEND_ORIGIN` | Allowed frontend origin for CORS |
+| `LINE_PRICE_TOLERANCE_PCT` | Optional line-price tolerance; blank means price variance requires review |
+| `CUMULATIVE_OVERRUN_TOLERANCE_PCT` | Optional cumulative quantity overrun tolerance; blank means overrun requires review |
 
 Frontend variables:
 
@@ -187,11 +191,14 @@ npm run build
 
 The sample PDFs are checked-in supplied assets. The application does not generate or replace them.
 
+The tests cover the four seeded outcomes, missing critical fields, ambiguous bundled lines, configured and missing tolerance values, PO/ledger consistency and the scanned-document limitation. Provider calls are not made by tests.
+
 ## Known limitations and future improvements
 
 - This is a local assignment application, not a production accounting system.
 - SQLite and in-memory run state are intentionally simple and reset on API restart.
 - Provider extraction requires valid API credentials; the offline tests do not call providers.
+- Gemini receives the original PDF and may interpret image-based documents, but OCR is not included or claimed. The Groq fallback requires a readable PDF text layer; scanned or poor-quality PDFs without one are reported as unavailable and can be retried after provider configuration.
 - PDF preview depends on the browser's built-in PDF viewer.
 - Uploaded PO ledger history is limited to records available in the seeded SQLite data and current application session.
 - Future improvements could include durable authentication, a production database, richer PDF/OCR handling, configurable vendor/PO administration and broader integration tests.

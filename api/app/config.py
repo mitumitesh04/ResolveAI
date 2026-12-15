@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     groq_api_key: str | None = None
     frontend_origin: str = "http://localhost:3000"
     extraction_prompt_version: str = "v1"
+    line_price_tolerance_pct: float | None = None
+    cumulative_overrun_tolerance_pct: float | None = None
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()
