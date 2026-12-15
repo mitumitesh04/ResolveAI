@@ -1,6 +1,8 @@
 import pytest
 
 from app.data import VENDORS
+from app.main import po_for_invoice
+from app.pipeline.fallback import investigate
 from app.extraction import ProviderError, _call_groq_once, _validate_invoice
 from app.pipeline.decide import decide
 from app.pipeline.rules import run_checks
@@ -73,3 +75,38 @@ def test_groq_text_fallback_reports_scanned_pdf_without_claiming_ocr(monkeypatch
         _call_groq_once(b"not-an-ocr-pdf", "scanned.pdf")
     assert raised.value.category == "malformed_request"
     assert "no readable text" in str(raised.value)
+
+
+def test_orbital_bank_normalization_passes_and_real_mismatch_identifies_field():
+    invoice = base_invoice(bank_account_last4=" 43-21 ", bank_ifsc=" demo0000789 ")
+    invoice = invoice.model_copy(update={"vendor_gstin": VENDORS[5]["gstin"], "vendor_name": VENDORS[5]["name"]})
+    po = {"po_number": "PO-MER-2026-0318", "lines": [{"description": "Ergonomic office chair OS-200", "qty": 10, "unit_price": 1000}]}
+    passed = next(check for check in run_checks(invoice, VENDORS[5], po, policy=Policy()) if check.code == "BANK_DETAILS")
+    assert passed.status == "pass"
+
+    mismatch = invoice.model_copy(update={"bank_ifsc": "DEMO0000788"})
+    failed = next(check for check in run_checks(mismatch, VENDORS[5], po, policy=Policy()) if check.code == "BANK_DETAILS")
+    assert failed.status == "fail"
+    assert failed.actual["mismatch_fields"] == ["ifsc"]
+    assert "••••4321" in failed.message or failed.actual["account_last4"] == "••••4321"
+
+
+def test_orbital_risk_invoice_keeps_arithmetic_primary_and_bank_passing():
+    invoice = ExtractedInvoice(
+        vendor_name=VENDORS[5]["name"], vendor_gstin=VENDORS[5]["gstin"], invoice_number="OWS-2026-0917", invoice_date="2026-12-01", po_reference="PO-MER-2026-0318",
+        lines=[Line(description="Ergonomic office chair OS-200", qty=14, unit_price=1200, amount=16800), Line(description="Dual-monitor desk mount DM-10", qty=12, unit_price=1100, amount=13200)],
+        taxable_value=30000, cgst=2700, sgst=2700, igst=0, total_tax=5400, tax_breakup_present=True, total=39400, bank_account_last4="4321", bank_ifsc="DEMO0000789",
+    )
+    po = po_for_invoice(invoice)
+    checks = run_checks(invoice, VENDORS[5], po, policy=Policy())
+    by_code = {check.code: check for check in checks}
+    assert by_code["BANK_DETAILS"].status == "pass"
+    assert by_code["TOTAL_ARITHMETIC"].status == "fail"
+    assert by_code["TOTAL_ARITHMETIC"].actual["calculated_total"] == 35400
+    assert by_code["LINE_MATCH"].status == "fail"
+    assert by_code["CUMULATIVE_PO"].status == "needs_review"
+    conclusion = investigate(checks, invoice, po)
+    decision = decide(invoice.model_dump(), [check.model_dump() for check in checks], conclusion, Policy())
+    assert decision["deciding_rule"] == "R4_INVALID_ARITHMETIC"
+    assert decision["root_cause"] == "INVALID_ARITHMETIC"
+    assert "R1_BANK_MISMATCH" not in decision["deciding_rule"]

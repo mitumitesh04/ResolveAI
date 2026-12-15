@@ -1,5 +1,6 @@
 """Pure invoice checks. Missing source data is never treated as zero."""
 from math import isclose
+import re
 
 from app.schemas import CheckResult, ExtractedInvoice, Policy
 
@@ -33,6 +34,20 @@ def _masked_account(value):
         return None
     digits = "".join(character for character in str(value) if character.isdigit())
     return f"••••{digits[-4:]}" if digits else "[not available]"
+
+
+def _normalize_account(value):
+    if value is None:
+        return None
+    digits = re.sub(r"\D", "", str(value))
+    return digits or None
+
+
+def _normalize_ifsc(value):
+    if value is None:
+        return None
+    normalized = re.sub(r"\s+", "", str(value)).upper()
+    return normalized or None
 
 
 def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, ledger_qty: float = 0, prior_fingerprint: bool = False, policy: Policy | None = None, ledger_lines: list[dict] | None = None, duplicate_match: dict | None = None):
@@ -191,23 +206,32 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
 
     bank_expected = None
     bank_actual = None
+    vendor_account = _normalize_account(vendor.get("bank_account_number") or vendor.get("bank_account_last4")) if vendor else None
+    invoice_account = _normalize_account(invoice.bank_account_number or invoice.bank_account_last4)
+    vendor_ifsc = _normalize_ifsc(vendor.get("bank_ifsc")) if vendor else None
+    invoice_ifsc = _normalize_ifsc(invoice.bank_ifsc)
+    bank_expected = {"account_last4": _masked_account(vendor_account), "ifsc": vendor_ifsc} if vendor else None
+    bank_actual = {"account_last4": _masked_account(invoice_account), "ifsc": invoice_ifsc} if vendor else None
     if not vendor:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because the vendor is not in vendor master."
-    elif not invoice.bank_account_last4 or not invoice.bank_ifsc:
+    elif not vendor_account or not vendor_ifsc:
+        bank_status = "needs_review"
+        bank_message = "Bank details were not verified because vendor master bank information is incomplete."
+    elif not invoice_account or not invoice_ifsc:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because the invoice is missing account or IFSC data."
-        bank_expected = {"account_last4": _masked_account(vendor.get("bank_account_last4")), "ifsc": vendor.get("bank_ifsc")}
-        bank_actual = {"account_last4": _masked_account(invoice.bank_account_last4), "ifsc": invoice.bank_ifsc}
     else:
-        account_match = invoice.bank_account_last4 == vendor.get("bank_account_last4")
-        ifsc_match = invoice.bank_ifsc == vendor.get("bank_ifsc")
+        master_full = _normalize_account(vendor.get("bank_account_number"))
+        invoice_full = _normalize_account(invoice.bank_account_number)
+        account_match = invoice_full == master_full if invoice_full and master_full else invoice_account[-4:] == vendor_account[-4:]
+        ifsc_match = invoice_ifsc == vendor_ifsc
         bank_status = "pass" if account_match and ifsc_match else "fail"
         mismatches = []
-        if not account_match: mismatches.append(f"account {_masked_account(invoice.bank_account_last4)} vs vendor master {_masked_account(vendor.get('bank_account_last4'))}")
-        if not ifsc_match: mismatches.append(f"IFSC {invoice.bank_ifsc or '[missing]'} vs vendor master {vendor.get('bank_ifsc') or '[missing]'}")
+        mismatch_fields = []
+        if not account_match: mismatch_fields.append("account"); mismatches.append(f"account {_masked_account(invoice_account)} vs vendor master {_masked_account(vendor_account)}")
+        if not ifsc_match: mismatch_fields.append("ifsc"); mismatches.append(f"IFSC {invoice_ifsc or '[missing]'} vs vendor master {vendor_ifsc or '[missing]'}")
         bank_message = "Bank details match vendor master." if bank_status == "pass" else "Bank details differ from vendor master: " + "; ".join(mismatches) + "."
-        bank_expected = {"account_last4": _masked_account(vendor.get("bank_account_last4")), "ifsc": vendor.get("bank_ifsc")}
-        bank_actual = {"account_last4": _masked_account(invoice.bank_account_last4), "ifsc": invoice.bank_ifsc}
+        bank_actual["mismatch_fields"] = mismatch_fields
     checks.append(_check("BANK_DETAILS", bank_status, bank_message, expected=bank_expected, actual=bank_actual, refs=["EV-BANK-01"] if vendor else []))
     return checks

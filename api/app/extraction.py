@@ -68,6 +68,7 @@ Use null for a field that is not present or could not be extracted. Do not inven
 Extract CGST, SGST, IGST, total_tax and tax_breakup_present separately.
 Set tax_breakup_present to true only when the PDF explicitly contains a tax breakup.
 If a tax type is explicitly shown as zero or not applicable, return 0; if it cannot be determined, return null.
+Extract the complete bank account number when printed; otherwise extract only bank_account_last4. Never invent either value.
 Required JSON schema:
 {schema}
 Source filename: {filename}

@@ -26,6 +26,7 @@ class ExtractedInvoice(BaseModel):
     tax_inclusive_flag: bool | None = None
     total: float | None = None
     bank_account_last4: str | None = None
+    bank_account_number: str | None = None
     bank_ifsc: str | None = None
     field_confidence: dict[str, float] = Field(default_factory=dict)
 

@@ -161,7 +161,8 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     if duplicate_match:
         run["evidence"].append({"evidence_id": "EV-DUP-01", "source": "Invoice history", "data": duplicate_match})
     if vendor:
-        run["evidence"].append({"evidence_id": "EV-BANK-01", "source": "Vendor master comparison", "data": {"expected_account_last4": f"••••{vendor.get('bank_account_last4', '')[-4:]}", "actual_account_last4": f"••••{(invoice.bank_account_last4 or '')[-4:]}", "expected_ifsc": vendor.get("bank_ifsc"), "actual_ifsc": invoice.bank_ifsc}})
+        bank_check = next(check for check in checks if check.code == "BANK_DETAILS")
+        run["evidence"].append({"evidence_id": "EV-BANK-01", "source": "Vendor master comparison", "data": {"expected": bank_check.expected, "actual": bank_check.actual}})
     if any("EV-PO-01" in check.evidence_refs for check in checks):
         run["evidence"].append({"evidence_id": "EV-PO-01", "source": "PO line mapping", "data": {"po_number": purchase_order["po_number"] if purchase_order else None, "invoice_lines": [line.model_dump() for line in invoice.lines], "po_lines": purchase_order["lines"] if purchase_order else []}})
     if all(check.status == "pass" for check in checks):
