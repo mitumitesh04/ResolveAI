@@ -33,7 +33,7 @@ def _masked_account(value):
     if not value:
         return None
     digits = "".join(character for character in str(value) if character.isdigit())
-    return f"••••{digits[-4:]}" if digits else "[not available]"
+    return f"••••{digits[-4:]}" if len(digits) >= 4 else "••••"
 
 
 def _normalize_account(value):
@@ -50,9 +50,68 @@ def _normalize_ifsc(value):
     return normalized or None
 
 
-def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, ledger_qty: float = 0, prior_fingerprint: bool = False, policy: Policy | None = None, ledger_lines: list[dict] | None = None, duplicate_match: dict | None = None):
+def _valid_account(value, allow_last4=False):
+    if value is None:
+        return False
+    raw = str(value).strip()
+    if not re.fullmatch(r"\d(?:[\d -]*\d)?", raw):
+        return False
+    digits = re.sub(r"\D", "", raw)
+    return (allow_last4 and len(digits) == 4) or 9 <= len(digits) <= 18
+
+
+def _valid_ifsc(value):
+    return bool(value and re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", value))
+
+
+def invoice_arithmetic(invoice: ExtractedInvoice) -> dict:
+    lines = []
+    for line in invoice.lines:
+        calculated_amount = line.qty * line.unit_price if line.qty is not None and line.unit_price is not None else None
+        difference = line.amount - calculated_amount if line.amount is not None and calculated_amount is not None else None
+        lines.append({
+            "description": line.description,
+            "qty": line.qty,
+            "unit_price": line.unit_price,
+            "extracted_amount": line.amount,
+            "calculated_amount": calculated_amount,
+            "amount_difference": difference,
+            "amount_matches": difference is not None and isclose(difference, 0, abs_tol=1),
+        })
+    extracted_line_total = sum(line.amount for line in invoice.lines) if all(line.amount is not None for line in invoice.lines) else None
+    calculated_line_total = sum(line["calculated_amount"] for line in lines) if all(line["calculated_amount"] is not None for line in lines) else None
+    tax_components = (invoice.cgst, invoice.sgst, invoice.igst)
+    component_total = sum(tax_components) if all(value is not None for value in tax_components) else None
+    tax_total = invoice.total_tax if invoice.total_tax is not None else component_total
+    calculated_total = extracted_line_total + tax_total if extracted_line_total is not None and tax_total is not None else None
+    taxable_value_difference = extracted_line_total - invoice.taxable_value if extracted_line_total is not None and invoice.taxable_value is not None else None
+    tax_component_difference = component_total - invoice.total_tax if component_total is not None and invoice.total_tax is not None else None
+    return {
+        "lines": lines,
+        "extracted_line_total": extracted_line_total,
+        "calculated_line_total": calculated_line_total,
+        "taxable_value": invoice.taxable_value,
+        "taxable_value_difference": taxable_value_difference,
+        "taxable_value_matches_lines": taxable_value_difference is not None and isclose(taxable_value_difference, 0, abs_tol=1),
+        "cgst": invoice.cgst,
+        "sgst": invoice.sgst,
+        "igst": invoice.igst,
+        "component_tax_total": component_total,
+        "extracted_total_tax": invoice.total_tax,
+        "tax_component_difference": tax_component_difference,
+        "tax_components_match_total": tax_component_difference is not None and isclose(tax_component_difference, 0, abs_tol=1),
+        "tax_breakup_present": invoice.tax_breakup_present,
+        "invoice_total": invoice.total,
+        "calculated_total": calculated_total,
+        "total_difference": invoice.total - calculated_total if invoice.total is not None and calculated_total is not None else None,
+        "total_matches_calculation": bool(invoice.lines) and invoice.total is not None and calculated_total is not None and isclose(invoice.total, calculated_total, abs_tol=1),
+    }
+
+
+def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, ledger_qty: float = 0, prior_fingerprint: bool = False, policy: Policy | None = None, ledger_lines: list[dict] | None = None, duplicate_match: dict | None = None, arithmetic_result: dict | None = None):
     policy = policy or Policy()
     checks = []
+    arithmetic_result = arithmetic_result or invoice_arithmetic(invoice)
     required_fields = {"invoice_number": invoice.invoice_number, "invoice_date": invoice.invoice_date, "vendor_name": invoice.vendor_name, "vendor_gstin": invoice.vendor_gstin, "total": invoice.total}
     missing_fields = [name for name, value in required_fields.items() if value is None or value == ""]
     uncertain_fields = [name for name in required_fields if name not in missing_fields and invoice.field_confidence.get(name, 1) < .7]
@@ -71,8 +130,9 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         vendor_message = "Vendor matched by GSTIN." if vendor else "Vendor not found in vendor master."
     checks.append(_check("VENDOR_MATCH", vendor_status, vendor_message))
     approved = vendor.get("approved") if vendor else None
-    vendor_status = "not_evaluated" if not vendor else ("needs_review" if approved is None else ("pass" if bool(approved) else "fail"))
-    checks.append(_check("VENDOR_APPROVED", vendor_status, "Vendor is approved." if approved is True else "Vendor approval was not evaluated because the vendor is missing from vendor master." if not vendor else "Vendor approval is not recorded in vendor master." if approved is None else "Vendor is not approved in vendor master."))
+    approved = None if approved is None else bool(approved)
+    vendor_status = "not_evaluated" if not vendor else ("needs_review" if approved is None else ("pass" if approved else "fail"))
+    checks.append(_check("VENDOR_APPROVED", vendor_status, "Vendor is approved." if approved else "Vendor approval was not evaluated because the vendor is missing from vendor master." if not vendor else "Vendor approval is not recorded in vendor master." if approved is None else "Vendor is not approved in vendor master."))
     po_status = "pass" if po else ("needs_review" if not invoice.po_reference else "fail")
     po_message = f"Matched {po['po_number']}." if po else ("PO matching was not evaluated because the invoice has no PO reference. Provide a PO number or supporting procurement evidence." if not invoice.po_reference else "The extracted PO reference did not match a purchase order in the ledger.")
     checks.append(_check("PO_FOUND", po_status, po_message))
@@ -119,8 +179,7 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         arithmetic_expected = {"required": ["line amounts", "CGST", "SGST", "IGST", "total"]}
         arithmetic_actual = {"missing": missing_arithmetic}
     else:
-        tax_for_arithmetic = invoice.total_tax if invoice.total_tax is not None else invoice.cgst + invoice.sgst + invoice.igst
-        arithmetic = sum(line.amount for line in invoice.lines) + tax_for_arithmetic
+        arithmetic = arithmetic_result["calculated_total"]
         arithmetic_status = "pass" if isclose(arithmetic, invoice.total, abs_tol=1) else "fail"
         arithmetic_message = f"Lines and taxes total ₹{arithmetic:,.2f}; invoice total is ₹{invoice.total:,.2f}."
         arithmetic_expected = {"total": invoice.total}
@@ -203,14 +262,22 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         checks.append(_check("CUMULATIVE_PO", status, cumulative_message, expected={"po_number": po["po_number"], "ordered": ordered, "overrun_tolerance_pct": policy.cumulative_overrun_tolerance_pct, "lines": cumulative_lines}, actual={"billed": billed}, refs=["EV-01"]))
 
     match = duplicate_match or ({"match_type": "confirmed", "invoice_number": "prior invoice"} if prior_fingerprint else None)
-    duplicate_status = "fail" if match and match.get("match_type") == "confirmed" else ("needs_review" if match else "pass")
-    duplicate_message = (f"Confirmed duplicate of {match['invoice_number']}." if duplicate_status == "fail" else f"Potential duplicate; similar prior invoice {match['invoice_number']} requires review." if match else "No duplicate found in the available invoice database; this is not a global duplicate-free guarantee.")
+    match_type = match.get("match_type") if match else None
+    duplicate_status = "fail" if match_type == "confirmed" else ("pass" if match_type == "different_vendor" else ("needs_review" if match else "pass"))
+    duplicate_message = (
+        f"Confirmed duplicate of {match['invoice_number']}." if match_type == "confirmed"
+        else f"Potential duplicate; similar prior invoice {match['invoice_number']} requires review." if match_type == "potential"
+        else f"Invoice number {match['invoice_number']} is recorded for a different vendor and was not treated as a duplicate." if match_type == "different_vendor"
+        else "No duplicate found in the available invoice database; this is not a global duplicate-free guarantee."
+    )
     checks.append(_check("DUPLICATE_CHECK", duplicate_status, duplicate_message, expected=match, refs=["EV-DUP-01"] if match else []))
 
     bank_expected = None
     bank_actual = None
-    vendor_account = _normalize_account(vendor.get("bank_account_number") or vendor.get("bank_account_last4")) if vendor else None
-    invoice_account = _normalize_account(invoice.bank_account_number or invoice.bank_account_last4)
+    vendor_account_value = (vendor.get("bank_account_number") or vendor.get("bank_account_last4")) if vendor else None
+    invoice_account_value = invoice.bank_account_number or invoice.bank_account_last4
+    vendor_account = _normalize_account(vendor_account_value)
+    invoice_account = _normalize_account(invoice_account_value)
     vendor_ifsc = _normalize_ifsc(vendor.get("bank_ifsc")) if vendor else None
     invoice_ifsc = _normalize_ifsc(invoice.bank_ifsc)
     bank_expected = {"account_last4": _masked_account(vendor_account), "ifsc": vendor_ifsc} if vendor else None
@@ -218,9 +285,25 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
     if not vendor:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because the vendor is not in vendor master."
+    elif vendor_account and not _valid_account(vendor_account_value, allow_last4=not vendor.get("bank_account_number")):
+        bank_status = "fail"
+        bank_message = "Vendor master bank account number is invalid."
+        bank_actual["invalid_fields"] = ["vendor_account_number"]
+    elif vendor_ifsc and not _valid_ifsc(vendor_ifsc):
+        bank_status = "fail"
+        bank_message = "Vendor master IFSC code is invalid."
+        bank_actual["invalid_fields"] = ["vendor_ifsc"]
     elif not vendor_account or not vendor_ifsc:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because vendor master bank information is incomplete."
+    elif invoice_account and not _valid_account(invoice_account_value, allow_last4=not invoice.bank_account_number):
+        bank_status = "fail"
+        bank_message = "Invoice bank account number is invalid and could not be matched to vendor master."
+        bank_actual["invalid_fields"] = ["invoice_account_number"]
+    elif invoice_ifsc and not _valid_ifsc(invoice_ifsc):
+        bank_status = "fail"
+        bank_message = "Invoice IFSC code is invalid and could not be matched to vendor master."
+        bank_actual["invalid_fields"] = ["invoice_ifsc"]
     elif not invoice_account or not invoice_ifsc:
         bank_status = "needs_review"
         bank_message = "Bank details were not verified because the invoice is missing account or IFSC data."

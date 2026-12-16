@@ -79,3 +79,11 @@ class PurchaseOrderDraft(BaseModel):
     total: float | None = None
     field_confidence: dict[str, float] = Field(default_factory=dict)
 
+class VendorUpsert(BaseModel):
+    name: str
+    gstin: str | None = None
+    approved: bool | None = None
+    bank_account_number: str | None = None
+    bank_ifsc: str | None = None
+    clear_bank_account: bool = False
+

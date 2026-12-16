@@ -20,14 +20,14 @@ def initialize_db() -> sqlite3.Connection:
     """Create the schema and baseline records without deleting uploaded data."""
     connection = connect()
     connection.executescript("""
-        CREATE TABLE IF NOT EXISTS vendors(id TEXT PRIMARY KEY,name TEXT,gstin TEXT,state_code TEXT,address TEXT,bank_account_last4 TEXT,bank_ifsc TEXT,approved INTEGER);
+        CREATE TABLE IF NOT EXISTS vendors(id TEXT PRIMARY KEY,name TEXT,gstin TEXT,state_code TEXT,address TEXT,bank_account_last4 TEXT,bank_account_number TEXT,bank_ifsc TEXT,approved INTEGER);
         CREATE TABLE IF NOT EXISTS purchase_orders(id TEXT PRIMARY KEY,po_number TEXT UNIQUE,vendor_id TEXT,issue_date TEXT,required_by TEXT,status TEXT,currency TEXT,lines_json TEXT,amendments_json TEXT,source_document TEXT,verification_status TEXT,extraction_json TEXT,document_hash TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS po_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT,po_id TEXT,line_no INTEGER,invoice_id TEXT,qty_billed REAL,amount_billed REAL,created_at TEXT);
         CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,status TEXT,stage TEXT,verdict TEXT,root_cause TEXT,started_at TEXT,finished_at TEXT,duration_ms INTEGER,agent_mode_used TEXT,sample_id TEXT,filename TEXT,file_path TEXT,po_reference_override TEXT,extraction_json TEXT,checks_json TEXT,evidence_json TEXT,conclusion_json TEXT,decision_json TEXT,action_json TEXT);
         CREATE TABLE IF NOT EXISTS run_events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT,seq INTEGER,ts TEXT,stage TEXT,type TEXT,payload_json TEXT,UNIQUE(run_id,seq));
     """)
     _ensure_columns(connection, "purchase_orders", {"source_document": "TEXT", "verification_status": "TEXT", "extraction_json": "TEXT", "document_hash": "TEXT"})
-    _ensure_columns(connection, "vendors", {"approved": "INTEGER"})
+    _ensure_columns(connection, "vendors", {"approved": "INTEGER", "bank_account_number": "TEXT"})
     _ensure_columns(connection, "runs", {"filename": "TEXT", "file_path": "TEXT", "po_reference_override": "TEXT"})
     connection.commit()
 

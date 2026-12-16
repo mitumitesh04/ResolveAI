@@ -2,6 +2,34 @@
 from app.schemas import Policy
 
 
+def _tax_inclusive_policy_eligible(extraction, checks, policy):
+    if not policy.accept_tax_inclusive_reconciliation or not extraction.get("tax_inclusive_flag") or extraction.get("tax_breakup_present") is True:
+        return False
+    by = {check.get("code") if isinstance(check, dict) else check.code: check for check in checks}
+    arithmetic = by.get("TOTAL_ARITHMETIC")
+    gst = by.get("GST_CHECK")
+    if not arithmetic or not gst:
+        return False
+    arithmetic_status = arithmetic.get("status") if isinstance(arithmetic, dict) else arithmetic.status
+    gst_status = gst.get("status") if isinstance(gst, dict) else gst.status
+    if arithmetic_status != "pass" or gst_status != "needs_review":
+        return False
+    for check in checks:
+        status = check.get("status") if isinstance(check, dict) else check.status
+        if status == "fail":
+            return False
+        if status != "needs_review":
+            continue
+        code = check.get("code") if isinstance(check, dict) else check.code
+        message = check.get("message", "") if isinstance(check, dict) else check.message
+        if code == "GST_CHECK":
+            continue
+        if code == "LINE_MATCH" and "tax-inclusive line pricing requires review" in message.lower():
+            continue
+        return False
+    return True
+
+
 def decide(extraction, checks, conclusion, policy: Policy | None = None):
     policy = policy or Policy()
     by = {check["code"] if isinstance(check, dict) else check.code: check for check in checks}
@@ -36,8 +64,6 @@ def decide(extraction, checks, conclusion, policy: Policy | None = None):
         return result("HOLD", "R1_BANK_MISMATCH", "BANK_DETAILS_MISMATCH")
     if status("DUPLICATE_CHECK") == "fail":
         return result("REJECT", "R2_EXACT_DUPLICATE", "DUPLICATE_INVOICE")
-    if conclusion and conclusion.get("root_cause") == "DUPLICATE_RESUBMISSION" and conclusion.get("validated") and conclusion.get("confidence", 0) >= .8:
-        return result("REJECT", "R3_CONFIRMED_DUPLICATE", "DUPLICATE_INVOICE")
     if status("EXTRACTION_CONFIDENCE") == "needs_review":
         return result("HOLD", "R7_EXTRACTION_INCOMPLETE", "EXTRACTION_INCOMPLETE")
     if status("TOTAL_ARITHMETIC") == "fail":
@@ -54,7 +80,7 @@ def decide(extraction, checks, conclusion, policy: Policy | None = None):
         return result("HOLD", "R9_CUMULATIVE_OVERRUN", "CUMULATIVE_OVERBILLING" if status("CUMULATIVE_PO") == "fail" else "CUMULATIVE_POLICY_REVIEW")
     if all((check.get("status") if isinstance(check, dict) else check.status) in ("pass", "not_applicable", "not_evaluated") for check in checks):
         return result("APPROVE", "R10_ALL_PASS", "ALL_CHECKS_PASSED")
-    if conclusion and conclusion.get("root_cause") == "TAX_INCLUSIVE_PRESENTATION" and conclusion.get("validated") and conclusion.get("confidence", 0) >= .8 and policy.accept_tax_inclusive_reconciliation:
+    if _tax_inclusive_policy_eligible(extraction, checks, policy):
         return result("APPROVE_WITH_NOTE", "R11_TAX_PRESENTATION", "TAX_INCLUSIVE_PRESENTATION")
     if status("LINE_MATCH") == "fail":
         return result("HOLD", "R12_LINE_MISMATCH", "LINE_MISMATCH")

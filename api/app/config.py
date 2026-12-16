@@ -1,8 +1,7 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
-    database_url: str = "sqlite:///./resolveai.db"
-    agent_mode: str = "fallback"
+    agent_mode: str = "auto"
     gemini_model: str = "gemini-3.5-flash-lite"
     groq_model: str = "llama-3.3-70b-versatile"
     gemini_api_key: str | None = None

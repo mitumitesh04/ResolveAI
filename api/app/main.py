@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -11,14 +12,13 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
-from app.data import VENDORS, po_for, samples
+from app.data import po_for, samples
 from app.db import connect, initialize_db
 from app.extraction import ExtractionError, extract_pdf, extract_purchase_order_pdf, pdf_has_text_layer
 from app.pipeline.decide import decide
-from app.pipeline.fallback import investigate
-from app.pipeline.rules import run_checks
-from app.pipeline.validator import validate
-from app.schemas import Policy, PurchaseOrderDraft
+from app.pipeline.investigation import investigate_exceptions
+from app.pipeline.rules import invoice_arithmetic, run_checks
+from app.schemas import Policy, PurchaseOrderDraft, VendorUpsert
 
 app = FastAPI(title="ResolveAI", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin, "http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:3001", "http://127.0.0.1:3001"], allow_methods=["*"], allow_headers=["*"])
@@ -30,6 +30,65 @@ PO_UPLOAD_DIR = UPLOAD_DIR / "po"
 UPLOAD_DIR.mkdir(exist_ok=True)
 PO_UPLOAD_DIR.mkdir(exist_ok=True)
 initialize_db()
+
+
+def normalize_identifier(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
+
+
+def _account_digits(value) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _safe_invoice_data(payload: dict) -> dict:
+    safe = dict(payload)
+    account = safe.pop("bank_account_number", None)
+    if account and not safe.get("bank_account_last4"):
+        digits = _account_digits(account)
+        safe["bank_account_last4"] = digits[-4:] if len(digits) >= 4 else None
+    return safe
+
+
+def _public_vendor(vendor: dict | None) -> dict | None:
+    if not vendor:
+        return None
+    account = vendor.get("bank_account_number") or vendor.get("bank_account_last4")
+    digits = _account_digits(account)
+    approved = vendor.get("approved")
+    return {
+        "id": vendor.get("id"),
+        "name": vendor.get("name"),
+        "gstin": vendor.get("gstin"),
+        "state_code": vendor.get("state_code"),
+        "address": vendor.get("address"),
+        "bank_account_last4": digits[-4:] if len(digits) >= 4 else None,
+        "bank_account_present": bool(str(account or "").strip()),
+        "bank_ifsc": vendor.get("bank_ifsc"),
+        "approved": None if approved is None else bool(approved),
+    }
+
+
+def _canonical_gstin(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", value).upper()
+
+
+def _vendor_for_gstin(db, gstin: str, exclude_id: str | None = None):
+    key = normalize_identifier(gstin)
+    rows = db.execute("SELECT id,gstin FROM vendors ORDER BY rowid DESC").fetchall()
+    return next(
+        (row for row in rows if row["id"] != exclude_id and normalize_identifier(row["gstin"]) == key),
+        None,
+    )
+
+
+def _validate_vendor_identity(name: str, gstin: str | None) -> tuple[str, str]:
+    cleaned_name = name.strip()
+    canonical_gstin = _canonical_gstin(gstin.strip()) if gstin else ""
+    if not cleaned_name:
+        raise HTTPException(422, "Vendor name is required")
+    if not canonical_gstin:
+        raise HTTPException(422, "Supplier GSTIN is required to create or match a vendor record")
+    return cleaned_name, canonical_gstin
 
 
 def restore_persisted_runs() -> None:
@@ -78,12 +137,17 @@ def emit(run_id: str, stage: str, event_type: str, payload: dict) -> dict:
 
 
 def vendor_for(invoice):
-    if invoice.vendor_gstin:
+    target_gstin = normalize_identifier(invoice.vendor_gstin)
+    if target_gstin:
         with connect() as db:
-            row = db.execute("SELECT id,name,gstin,state_code,bank_account_last4,bank_ifsc,approved FROM vendors WHERE gstin = ? COLLATE NOCASE", (invoice.vendor_gstin.strip(),)).fetchone()
+            rows = db.execute("SELECT * FROM vendors ORDER BY rowid DESC").fetchall()
+            row = next((item for item in rows if normalize_identifier(item["gstin"]) == target_gstin), None)
         if row:
-            return dict(row)
-    return next((vendor for vendor in VENDORS if vendor["gstin"].casefold() == (invoice.vendor_gstin or "").strip().casefold()), None)
+            result = dict(row)
+            if result.get("approved") is not None:
+                result["approved"] = bool(result["approved"])
+            return result
+    return None
 
 
 def configured_policy() -> Policy:
@@ -94,6 +158,9 @@ def po_for_invoice(invoice):
     reference = (invoice.po_reference or "").strip()
     if not reference:
         return None
+    record = po_record(reference)
+    if record:
+        return record
     with connect() as db:
         row = db.execute(
             "SELECT po_number, lines_json FROM purchase_orders WHERE po_number = ? COLLATE NOCASE",
@@ -129,11 +196,9 @@ def po_record(po_number: str) -> dict | None:
         line["billed_qty"] = billed_by_line.get(line_no, 0)
         line["remaining_qty"] = max(0, float(line.get("qty") or 0) - line["billed_qty"])
     record["ledger"] = ledger
-    record["vendor"] = next((vendor for vendor in VENDORS if vendor["id"] == record["vendor_id"]), None)
-    if not record["vendor"]:
-        with connect() as db:
-            vendor_row = db.execute("SELECT id,name,gstin,state_code,bank_account_last4,bank_ifsc,approved FROM vendors WHERE id = ?", (record["vendor_id"],)).fetchone()
-        record["vendor"] = dict(vendor_row) if vendor_row else None
+    with connect() as db:
+        vendor_row = db.execute("SELECT * FROM vendors WHERE id = ?", (record["vendor_id"],)).fetchone()
+    record["vendor"] = _public_vendor(dict(vendor_row) if vendor_row else None)
     return record
 
 
@@ -143,11 +208,17 @@ def ledger_for_po(po_number: str) -> list[dict]:
     return [{"invoice_number": row["invoice_id"], "line_no": row["line_no"], "qty": row["qty_billed"], "amount": row["amount_billed"]} for row in rows]
 
 
-def duplicate_history_for(invoice) -> dict | None:
+def duplicate_history_for(invoice, vendor_gstin=None, invoice_number=None) -> dict | None:
     """Return the best prior-invoice match, with enough detail for evidence."""
     def line_signature(value):
-        return sorted((str(line.get("description", "")).strip().casefold(), float(line.get("qty", 0)), float(line.get("unit_price", 0))) for line in value or [])
+        return sorted((str(line.get("description", "")).strip().casefold(), float(line.get("qty") or 0), float(line.get("unit_price") or 0)) for line in value or [])
 
+    target_gstin = normalize_identifier(vendor_gstin if vendor_gstin is not None else invoice.vendor_gstin)
+    target_number = normalize_identifier(invoice_number if invoice_number is not None else invoice.invoice_number)
+    if not target_gstin or not target_number:
+        return None
+    potential_match = None
+    different_vendor_match = None
     with connect() as db:
         rows = db.execute("SELECT id, extraction_json FROM runs WHERE status = 'completed' ORDER BY rowid DESC").fetchall()
     for row in rows:
@@ -155,13 +226,17 @@ def duplicate_history_for(invoice) -> dict | None:
             prior = json.loads(row["extraction_json"] or "{}")
         except json.JSONDecodeError:
             continue
-        if prior.get("vendor_gstin") != invoice.vendor_gstin:
-            continue
-        if prior.get("invoice_number") == invoice.invoice_number:
+        prior_gstin = normalize_identifier(prior.get("vendor_gstin"))
+        prior_number = normalize_identifier(prior.get("invoice_number"))
+        same_vendor = prior_gstin == target_gstin
+        same_number = prior_number == target_number
+        if same_vendor and same_number:
             return {"match_type": "confirmed", "invoice_number": prior.get("invoice_number"), "run_id": row["id"], "reason": "same invoice number and vendor"}
-        if prior.get("total") == invoice.total and line_signature(prior.get("lines")) == line_signature([line.model_dump() for line in invoice.lines]):
-            return {"match_type": "potential", "invoice_number": prior.get("invoice_number"), "run_id": row["id"], "reason": "same vendor, total and commercial lines"}
-    return None
+        if same_vendor and prior.get("total") == invoice.total and line_signature(prior.get("lines")) == line_signature([line.model_dump() for line in invoice.lines]):
+            potential_match = potential_match or {"match_type": "potential", "invoice_number": prior.get("invoice_number"), "run_id": row["id"], "reason": "same vendor, total and commercial lines"}
+        elif same_number and prior_gstin and prior_gstin != target_gstin:
+            different_vendor_match = different_vendor_match or {"match_type": "different_vendor", "invoice_number": prior.get("invoice_number"), "run_id": row["id"], "reason": "same invoice number, different vendor"}
+    return potential_match or different_vendor_match
 
 
 def shaped_run(run_id: str) -> dict:
@@ -175,15 +250,32 @@ def shaped_run(run_id: str) -> dict:
     run.setdefault("checks", [])
     run.setdefault("evidence", [])
     run.setdefault("ledger", [])
+    for key in ("invoice", "extraction"):
+        if isinstance(run.get(key), dict):
+            run[key] = _safe_invoice_data(run[key])
     run["events"] = EVENTS.get(run_id, [])
     return run
 
 
-def action_title(decision: dict, conclusion: dict | None) -> str:
+def action_title(decision: dict, conclusion: dict | None, checks: list[dict] | None = None) -> str:
     if (conclusion or {}).get("root_cause") == "TAX_INCLUSIVE_PRESENTATION":
         return "Request GST-compliant invoice"
     if decision.get("root_cause") == "BANK_DETAILS_MISMATCH":
         return "Verify vendor bank details before payment"
+    checks_by_code = {check.get("code"): check for check in checks or []}
+    if decision.get("deciding_rule") == "R2_EXACT_DUPLICATE":
+        return "Verify the previous invoice before payment"
+    if decision.get("deciding_rule") == "R15_NEEDS_REVIEW":
+        if checks_by_code.get("DUPLICATE_CHECK", {}).get("status") == "needs_review":
+            return "Verify the previous invoice before payment"
+        approval_missing = checks_by_code.get("VENDOR_APPROVED", {}).get("status") == "needs_review"
+        bank_incomplete = checks_by_code.get("BANK_DETAILS", {}).get("status") == "needs_review"
+        if approval_missing and bank_incomplete:
+            return "Request approval from the procurement team and complete vendor banking verification"
+        if approval_missing:
+            return "Request approval from the procurement team"
+        if bank_incomplete:
+            return "Complete vendor banking verification"
     return {"APPROVE": "Ready for payment", "REJECT": "Return invoice to vendor"}.get(decision["verdict"], "Review invoice exception")
 
 
@@ -200,10 +292,11 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     sample = next((item for item in samples() if item["id"] == sample_id), None)
     vendor = vendor_for(invoice)
     purchase_order = po_for(sample_id) if sample else po_for_invoice(invoice)
-    stored_ledger = ledger_for_po(purchase_order["po_number"]) if purchase_order else []
+    stored_ledger = purchase_order.get("ledger") if purchase_order and "ledger" in purchase_order else (ledger_for_po(purchase_order["po_number"]) if purchase_order else [])
     duplicate_match = duplicate_history_for(invoice)
     prior = bool(duplicate_match)
     ledger_qty = sum(float(entry.get("qty", 0)) for entry in stored_ledger)
+    arithmetic = invoice_arithmetic(invoice)
     run = RUNS[run_id]
     if not ingest_already_emitted:
         emit(run_id, "ingest", "stage_started", {})
@@ -214,13 +307,13 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
     for group in ("vendor", "invoice", "lines", "tax", "bank"):
         emit(run_id, "extract", "field_extracted", {"group": group, "value": "available"})
     run["extraction_source"] = extraction_source
-    run["invoice"] = invoice.model_dump(mode="json")
+    run["invoice"] = _safe_invoice_data(invoice.model_dump(mode="json"))
     run["extraction"] = run["invoice"]
     emit(run_id, "extract", "extracted", {"cached": extraction_source == "cache", "source": extraction_source})
     emit(run_id, "extract", "stage_completed", {"duration_ms": 20})
     emit(run_id, "match", "stage_started", {})
     emit(run_id, "match", "stage_completed", {"vendor": vendor["name"] if vendor else None, "po": purchase_order["po_number"] if purchase_order else None, "po_match_method": "explicit" if purchase_order else "not_found", "duration_ms": 1})
-    checks = run_checks(invoice, vendor, purchase_order, ledger_qty, prior, configured_policy(), ledger_lines=stored_ledger, duplicate_match=duplicate_match)
+    checks = run_checks(invoice, vendor, purchase_order, ledger_qty, prior, configured_policy(), ledger_lines=stored_ledger, duplicate_match=duplicate_match, arithmetic_result=arithmetic)
     run["checks"] = [check.model_dump() for check in checks]
     for check in checks:
         emit(run_id, "checks", "check_result", check.model_dump())
@@ -234,37 +327,66 @@ async def process_invoice(run_id: str, invoice, sample_id: str, extraction_sourc
         run["evidence"].append({"evidence_id": "EV-BANK-01", "source": "Vendor master comparison", "data": {"expected": bank_check.expected, "actual": bank_check.actual}})
     if any("EV-PO-01" in check.evidence_refs for check in checks):
         run["evidence"].append({"evidence_id": "EV-PO-01", "source": "PO line mapping", "data": {"po_number": purchase_order["po_number"] if purchase_order else None, "invoice_lines": [line.model_dump() for line in invoice.lines], "po_lines": purchase_order["lines"] if purchase_order else []}})
-    if all(check.status == "pass" for check in checks):
+    if not any(check.status in ("fail", "needs_review") for check in checks):
         conclusion = None
-        emit(run_id, "investigate", "investigation_skipped", {"reason": "All checks passed"})
-    elif not purchase_order:
-        conclusion = {"root_cause": "PO_MISSING", "confidence": 1.0, "explanation": "No purchase order reference was available, so PO ledger investigation was skipped.", "evidence": [], "recommended_action": "REQUEST_PO", "question_for_reviewer": "Which purchase order should this invoice be matched to?", "validated": True}
-        emit(run_id, "investigate", "investigation_skipped", {"reason": "No PO reference; PO ledger investigation skipped."})
+        emit(run_id, "investigate", "investigation_skipped", {"reason": "No failed or review-required checks"})
     else:
         emit(run_id, "investigate", "stage_started", {})
-        conclusion = investigate(checks, invoice, purchase_order, ledger_qty, prior, ledger_lines=stored_ledger, duplicate_match=duplicate_match)
-        conclusion["evidence"] = conclusion.get("evidence") or ([{"evidence_id": "EV-01", "field_path": "data.lines", "value": stored_ledger}] if purchase_order else [])
-        emit(run_id, "investigate", "agent_step", {"kind": "tool_call", "tool": "get_po_ledger", "purpose": "Check prior billing against the purchase order."})
-        prior_by_line = {}
-        for item in stored_ledger:
-            prior_by_line[item["line_no"]] = prior_by_line.get(item["line_no"], 0) + float(item.get("qty", 0))
-        line_summary = "; ".join(f"line {line_no}: {qty:,.0f} prior" for line_no, qty in sorted(prior_by_line.items())) or "no prior line billing"
-        emit(run_id, "investigate", "agent_step", {"kind": "tool_result", "tool": "get_po_ledger", "evidence_id": "EV-01", "summary": f"{purchase_order['po_number']}: {line_summary}."})
-        emit(run_id, "investigate", "agent_step", {"kind": "conclusion", **conclusion})
-        validation = validate(conclusion, run["evidence"])
-        conclusion["validated"] = validation["passed"]
-        emit(run_id, "investigate", "validation_result", validation)
+        def find_po(arguments):
+            reference = normalize_identifier(arguments.get("po_number"))
+            if not reference:
+                return {"queried": False, "found": False, "reason": "The invoice has no PO reference."}
+            record = None
+            if purchase_order and normalize_identifier(purchase_order.get("po_number")) == reference:
+                record = {**purchase_order, "ledger": stored_ledger}
+            return {"queried": True, "found": bool(record), "record": record}
+
+        def find_vendor(arguments):
+            requested_gstin = normalize_identifier(arguments.get("vendor_gstin"))
+            invoice_gstin = normalize_identifier(invoice.vendor_gstin)
+            if not requested_gstin or not invoice_gstin:
+                return {"queried": False, "found": False, "vendor": None, "reason": "The invoice GSTIN is unavailable."}
+            if normalize_identifier(requested_gstin) != normalize_identifier(invoice_gstin):
+                return {"queried": False, "found": False, "reason": "Vendor lookup is restricted to the invoice GSTIN."}
+            return {"queried": True, "found": bool(vendor), "vendor": _public_vendor(vendor)}
+
+        def find_history(arguments):
+            requested_gstin = normalize_identifier(arguments.get("vendor_gstin"))
+            requested_number = normalize_identifier(arguments.get("invoice_number"))
+            if not requested_gstin or not requested_number:
+                return {"queried": False, "found": False, "matches": [], "reason": "Invoice number or vendor GSTIN is unavailable."}
+            if requested_gstin != normalize_identifier(invoice.vendor_gstin) or requested_number != normalize_identifier(invoice.invoice_number):
+                return {"queried": False, "found": False, "matches": [], "reason": "History lookup is restricted to the current invoice and vendor."}
+            return {"queried": True, "found": bool(duplicate_match), "matches": [duplicate_match] if duplicate_match else [], "scope": "completed invoice history in the shared local database"}
+
+        investigation_tools = {
+            "get_po_record": {"source": "Purchase-order master and billing ledger", "handler": find_po, "reused": True},
+            "get_vendor_master": {"source": "Vendor master", "handler": find_vendor, "reused": True},
+            "search_invoice_history": {"source": "Completed invoice history", "handler": find_history, "reused": True},
+            "calculate_invoice_arithmetic": {"source": "Extracted invoice line and tax fields", "handler": lambda _arguments: arithmetic, "reused": True},
+        }
+        result = investigate_exceptions(
+            checks,
+            invoice,
+            investigation_tools,
+            lambda event_type, payload: emit(run_id, "investigate", event_type, payload),
+        )
+        run["evidence"].extend(result["evidence"])
+        conclusion = result["conclusion"]
+        run["investigation_status"] = result["status"]
+        if result.get("provider"):
+            run["agent_mode_used"] = result["provider"]
     decision = decide(invoice.model_dump(), run["checks"], conclusion, configured_policy())
     if conclusion:
         conclusion["root_cause"] = decision["root_cause"]
-    action = {"title": action_title(decision, conclusion), "body": action_body(decision, invoice, conclusion)}
+    action = {"title": action_title(decision, conclusion, run["checks"]), "body": action_body(decision, invoice, conclusion)}
     displayed_ledger = stored_ledger
     run.update({"po": purchase_order, "ledger": displayed_ledger, "conclusion": conclusion, "decision": decision, "action": action, "status": "completed", "filename": filename})
     emit(run_id, "decide", "decision", decision)
     emit(run_id, "resolve", "action_generated", action)
     emit(run_id, "resolve", "run_completed", {"verdict": decision["verdict"]})
     with connect() as db:
-        db.execute("UPDATE runs SET status=?,stage=?,verdict=?,root_cause=?,extraction_json=?,checks_json=?,evidence_json=?,conclusion_json=?,decision_json=?,action_json=? WHERE id=?", ("completed", "resolve", decision["verdict"], decision["root_cause"], json.dumps(run["extraction"]), json.dumps(run["checks"]), json.dumps(run.get("evidence", [])), json.dumps(conclusion), json.dumps(decision), json.dumps(action), run_id))
+        db.execute("UPDATE runs SET status=?,stage=?,verdict=?,root_cause=?,agent_mode_used=?,extraction_json=?,checks_json=?,evidence_json=?,conclusion_json=?,decision_json=?,action_json=? WHERE id=?", ("completed", "resolve", decision["verdict"], decision["root_cause"], run.get("agent_mode_used", settings.agent_mode), json.dumps(run["extraction"]), json.dumps(run["checks"]), json.dumps(run.get("evidence", [])), json.dumps(conclusion), json.dumps(decision), json.dumps(action), run_id))
         db.commit()
 
 
@@ -301,6 +423,78 @@ def health():
 @app.get("/api/samples")
 def get_samples():
     return [{"id": item["id"], "label": item["label"], "description": item["description"], "pdf_url": f"/api/samples/{item['id']}/file"} for item in samples()]
+
+
+@app.get("/api/vendors")
+def list_vendors(q: str | None = None):
+    with connect() as db:
+        rows = db.execute("SELECT * FROM vendors ORDER BY name COLLATE NOCASE").fetchall()
+    term = normalize_identifier(q)
+    if term:
+        rows = [
+            row for row in rows
+            if term in normalize_identifier(row["name"]) or term in normalize_identifier(row["gstin"])
+        ]
+    return [_public_vendor(dict(row)) for row in rows]
+
+
+@app.post("/api/vendors", status_code=201)
+def create_vendor(body: VendorUpsert):
+    name, gstin = _validate_vendor_identity(body.name, body.gstin)
+    if body.clear_bank_account:
+        raise HTTPException(422, "A new vendor has no saved bank account to clear")
+    bank_account = (body.bank_account_number or "").strip() or None
+    digits = _account_digits(bank_account)
+    bank_last4 = digits[-4:] if len(digits) >= 4 else None
+    bank_ifsc = (body.bank_ifsc or "").strip().upper() or None
+    with connect() as db:
+        if _vendor_for_gstin(db, gstin):
+            raise HTTPException(409, "A vendor with this GSTIN already exists")
+        vendor_id = f"vendor-{uuid.uuid4()}"
+        db.execute(
+            "INSERT INTO vendors(id,name,gstin,state_code,address,bank_account_last4,bank_account_number,bank_ifsc,approved) VALUES (?,?,?,?,?,?,?,?,?)",
+            (vendor_id, name, gstin, gstin[:2], "", bank_last4, bank_account, bank_ifsc, int(body.approved) if body.approved is not None else None),
+        )
+        db.commit()
+        row = db.execute("SELECT * FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+    return _public_vendor(dict(row))
+
+
+@app.put("/api/vendors/{vendor_id}")
+def update_vendor(vendor_id: str, body: VendorUpsert):
+    name, gstin = _validate_vendor_identity(body.name, body.gstin)
+    fields_set = body.model_fields_set
+    if body.clear_bank_account and body.bank_account_number and body.bank_account_number.strip():
+        raise HTTPException(422, "Choose either a new bank account or clearing the saved account")
+    with connect() as db:
+        current = db.execute("SELECT * FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+        if not current:
+            raise HTTPException(404, "Vendor not found")
+        if _vendor_for_gstin(db, gstin, exclude_id=vendor_id):
+            raise HTTPException(409, "A vendor with this GSTIN already exists")
+        account = current["bank_account_number"]
+        last4 = current["bank_account_last4"]
+        if body.clear_bank_account:
+            account, last4 = None, None
+        elif "bank_account_number" in fields_set and body.bank_account_number and body.bank_account_number.strip():
+            account = body.bank_account_number.strip()
+            digits = _account_digits(account)
+            last4 = digits[-4:] if len(digits) >= 4 else None
+        if "bank_ifsc" in fields_set:
+            ifsc = (body.bank_ifsc or "").strip().upper() or None
+        else:
+            ifsc = current["bank_ifsc"]
+        if "approved" in fields_set:
+            approved = int(body.approved) if body.approved is not None else None
+        else:
+            approved = current["approved"]
+        db.execute(
+            "UPDATE vendors SET name=?,gstin=?,state_code=?,bank_account_last4=?,bank_account_number=?,bank_ifsc=?,approved=? WHERE id=?",
+            (name, gstin, gstin[:2], last4, account, ifsc, approved, vendor_id),
+        )
+        db.commit()
+        row = db.execute("SELECT * FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+    return _public_vendor(dict(row))
 
 
 @app.get("/api/samples/{sample_id}/file")
@@ -374,10 +568,11 @@ def save_purchase_order(body: PurchaseOrderSave):
         existing = db.execute("SELECT po_number FROM purchase_orders WHERE po_number = ? COLLATE NOCASE OR (? IS NOT NULL AND document_hash = ?)", (po_number, document_hash, document_hash)).fetchone()
         if existing:
             return {"duplicate": True, "purchase_order": po_record(existing["po_number"])}
-        vendor = db.execute("SELECT id FROM vendors WHERE gstin = ? COLLATE NOCASE", (body.draft.supplier_gstin.strip(),)).fetchone()
+        vendor = _vendor_for_gstin(db, body.draft.supplier_gstin)
         vendor_id = vendor["id"] if vendor else f"vendor-{uuid.uuid4()}"
         if not vendor:
-            db.execute("INSERT INTO vendors(id,name,gstin,state_code,address,bank_account_last4,bank_ifsc,approved) VALUES (?,?,?,?,?,?,?,?)", (vendor_id, body.draft.supplier_name.strip(), body.draft.supplier_gstin.strip(), (body.draft.supplier_gstin or "")[:2], "", None, None, None))
+            canonical_gstin = _canonical_gstin(body.draft.supplier_gstin.strip())
+            db.execute("INSERT INTO vendors(id,name,gstin,state_code,address,bank_account_last4,bank_account_number,bank_ifsc,approved) VALUES (?,?,?,?,?,?,?,?,?)", (vendor_id, body.draft.supplier_name.strip(), canonical_gstin, canonical_gstin[:2], "", None, None, None, None))
         source_document = None
         if body.document_token:
             source_path = PO_UPLOAD_DIR / f"{body.document_token}.pdf"

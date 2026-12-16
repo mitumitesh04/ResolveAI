@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Check, Circle, Copy, FileUp, LoaderCircle, Mail, SlidersHorizontal, X, ZoomIn, ZoomOut, ChevronLeft, ChevronRight, ExternalLink } from 'lucide-react';
-import { API, Event, Run, Sample, counterfactual, createSampleRun, getPurchaseOrders, humanRoot, money, uploadRun, verdictLabel, verdictTone } from '../lib/api';
+import { API, Event, Run, Sample, apiErrorMessage, counterfactual, createSampleRun, getPurchaseOrders, humanRoot, money, uploadRun, verdictLabel, verdictTone } from '../lib/api';
 import { stageStatus, stages } from '../lib/runReducer';
 
 import { useRouter } from 'next/navigation';
@@ -30,7 +30,7 @@ export function UploadDialog({ open, onClose }: { open: boolean; onClose: () => 
   const [busy, setBusy] = useState(false);
   const [purchaseOrders, setPurchaseOrders] = useState<any[]>([]);
   const [selectedPo, setSelectedPo] = useState('');
-  useEffect(() => { if (open) getPurchaseOrders().then(setPurchaseOrders).catch(() => setPurchaseOrders([])); }, [open]);
+  useEffect(() => { if (open) getPurchaseOrders().then(setPurchaseOrders).catch(caught => setError(apiErrorMessage(caught))); }, [open]);
   if (!open) return null;
   async function submit(file?: File) {
     if (!file) return;
@@ -43,8 +43,8 @@ export function UploadDialog({ open, onClose }: { open: boolean; onClose: () => 
   }
   return <div className="drawer-backdrop" onClick={onClose}><div className="drawer" onClick={event => event.stopPropagation()}>
     <div className="panel-head"><h2>Upload invoice</h2><button className="button" onClick={onClose}><X size={16} /></button></div>
+    <aside className="info-callout"><div><strong>Before uploading an invoice</strong><p>Upload, review and save its corresponding Purchase Order in Procurement for item, quantity and amount matching. You can still upload without one; matching may then be unavailable for that run.</p></div><a className="button" href="/procurement">Go to Procurement</a></aside>
     <label className="small muted">Existing PO (optional)<select className="select" value={selectedPo} onChange={event => setSelectedPo(event.target.value)}><option value="">Let ResolveAI identify the PO</option>{purchaseOrders.map(po => <option value={po.po_number} key={po.po_number}>{po.po_number} · {po.vendor_name || po.vendor_gstin}</option>)}</select></label>
-    <p className="small muted">Need to add a new PO? <a href="/procurement">Upload it in Procurement</a>.</p>
     <Dropzone onFile={submit} busy={busy} />{error && <p className="rejected">{error}</p>}
   </div></div>;
 }
@@ -63,11 +63,12 @@ const sampleOutcome: Record<string, string> = { happy: 'APPROVE', potential_dupl
 export function SampleList({ samples }: { samples: Sample[] }) {
   const router = useRouter();
   const [busy, setBusy] = useState('');
-  return <div className="samples">{samples.map(sample => <div className="sample-row" key={sample.id}>
+  const [error, setError] = useState('');
+  return <>{error && <ApiErrorNotice message={error} />}<div className="samples">{samples.map(sample => <div className="sample-row" key={sample.id}>
     <div><strong>{sample.label}</strong><p>{sample.description}</p></div><VerdictBadge verdict={sampleOutcome[sample.id]} />
     {sample.pdf_url && <a className="button" href={`${API}${sample.pdf_url}`} target="_blank" rel="noreferrer"><ExternalLink size={14} /> View PDF</a>}
-    <button className="button" disabled={!!busy} onClick={async () => { setBusy(sample.id); const result = await createSampleRun(sample.id); router.push(`/runs/${result.run_id}`); }}>{busy === sample.id ? 'Starting…' : 'Run'}</button>
-  </div>)}</div>;
+    <button className="button" disabled={!!busy} onClick={async () => { setBusy(sample.id); setError(''); try { const result = await createSampleRun(sample.id); router.push(`/runs/${result.run_id}`); } catch (caught) { setError(apiErrorMessage(caught)); } finally { setBusy(''); } }}>{busy === sample.id ? 'Starting…' : 'Run'}</button>
+  </div>)}</div></>;
 }
 
 function stageDuration(events: Event[], stage: string) {
@@ -78,7 +79,7 @@ function stageDuration(events: Event[], stage: string) {
 export function StageRail({ events, running }: { events: Event[]; running: boolean }) {
   return <aside className="stage-rail"><div className="rail-label">Execution path</div>{stages.map(stage => {
     const status = stageStatus(events, stage, running);
-    return <div className={`stage ${status === 'running' ? 'current' : ''}`} key={stage}>
+    return <div className={`stage stage--${status} ${status === 'running' ? 'current' : ''}`} key={stage}>
       <span className={`stage-icon ${status === 'running' ? 'pulse' : ''}`}>{status === 'done' ? <Check size={15} /> : status === 'running' ? <LoaderCircle size={15} /> : status === 'failed' ? <X size={15} /> : <Circle size={10} />}</span>
       <span className="stage-copy"><strong>{stage[0].toUpperCase() + stage.slice(1)}</strong><small className="muted">{status === 'waiting' ? 'Waiting' : status === 'running' ? 'In progress' : status === 'failed' ? 'Failed' : 'Completed'} {stageDuration(events, stage) && `· ${stageDuration(events, stage)}`}</small></span>
     </div>;
@@ -101,21 +102,253 @@ function checkTone(status: string) { return status === 'pass' ? 'approved' : sta
 
 export function ChecksList({ checks = [] }: { checks: any[] }) {
   const exceptions = checks.filter(check => check.status === 'fail' || check.status === 'needs_review').length;
-  return <div className="validation-list"><div className="validation-summary"><strong>Validation results</strong><span className={`status ${exceptions ? 'hold' : 'approved'}`}><i className="dot" />{exceptions ? `${exceptions} exception${exceptions === 1 ? '' : 's'}` : 'All checks passed'}</span></div>
-    {checks.map(check => <details className="validation-row" key={check.code} open={check.status === 'fail'}><summary><span className={`status ${checkTone(check.status)}`}><i className="dot" />{checkLabel(check.status)}</span><span className="validation-name">{humanRoot(check.code)}</span><span className="validation-message">{check.message}</span></summary><div className="validation-detail"><p>{check.message}</p>{check.expected && <div><span className="small muted">Expected</span><pre>{JSON.stringify(check.expected, null, 2)}</pre></div>}{check.actual && <div><span className="small muted">Actual</span><pre>{JSON.stringify(check.actual, null, 2)}</pre></div>}{check.evidence_refs?.length > 0 && <div className="chips">{check.evidence_refs.map((ref: string) => <span className="chip" key={ref}>{ref}</span>)}</div>}</div></details>)}
+  const tone = checks.some(check => check.status === 'fail') ? 'rejected' : exceptions ? 'hold' : 'approved';
+  return <div className="validation-list"><div className="validation-summary"><strong>Validation results</strong><span className={`status ${tone}`}><i className="dot" />{exceptions ? `${exceptions} exception${exceptions === 1 ? '' : 's'}` : 'All checks passed'}</span></div>
+    {checks.map(check => <details className={`validation-row validation-row--${check.status}`} key={check.code} open={check.status === 'fail'}><summary><span className={`status ${checkTone(check.status)}`}><i className="dot" />{checkLabel(check.status)}</span><span className="validation-name">{humanRoot(check.code)}</span><span className="validation-message">{check.message}</span></summary><div className="validation-detail"><p>{check.message}</p>{check.expected && <div><span className="small muted">Expected</span><pre>{JSON.stringify(check.expected, null, 2)}</pre></div>}{check.actual && <div><span className="small muted">Actual</span><pre>{JSON.stringify(check.actual, null, 2)}</pre></div>}{check.evidence_refs?.length > 0 && <div className="chips">{check.evidence_refs.map((ref: string) => <span className="chip" key={ref}>{ref}</span>)}</div>}</div></details>)}
   </div>;
 }
 
+type InvestigationRow = { label: string; value: string };
+
+function investigationRows(tool: string | undefined, data: any): InvestigationRow[] {
+  const rows: InvestigationRow[] = [];
+  const add = (label: string, value: any) => {
+    if (value !== undefined) rows.push({ label, value: value === null || value === '' ? 'Not available' : String(value) });
+  };
+  const amount = (label: string, value: any) => {
+    if (value !== undefined) rows.push({ label, value: value === null ? 'Not available' : money(Number(value)) });
+  };
+  if (!data || typeof data !== 'object') return rows;
+  if (tool === 'get_vendor_master') {
+    const vendor = data.vendor || data.record?.vendor;
+    if (!vendor) return [{ label: 'Vendor lookup', value: data.reason || 'No matching vendor record was returned.' }];
+    add('Vendor', vendor.name);
+    add('GSTIN', vendor.gstin);
+    add('Approval', vendor.approved === true ? 'Approved' : vendor.approved === false ? 'Not approved' : 'Not recorded');
+    const account = vendor.bank_account_last4 || (vendor.bank_account_number ? String(vendor.bank_account_number).slice(-4) : null);
+    add('Bank account', account ? `Ending ${account}` : 'Not available');
+    add('IFSC', vendor.bank_ifsc || 'Not available');
+    return rows;
+  }
+  if (tool === 'get_po_record') {
+    const record = data.record;
+    if (!record) return [{ label: 'PO lookup', value: data.reason || 'No matching purchase order was returned.' }];
+    add('PO number', record.po_number);
+    add('Vendor', record.vendor_name || record.vendor?.name);
+    add('Status', record.status);
+    (record.lines || []).forEach((line: any, index: number) => {
+      const label = `Line ${line.line_no || index + 1} · ${line.description || 'PO line'}`;
+      const quantity = line.qty === undefined ? 'quantity unavailable' : `Qty ${line.qty}`;
+      const price = line.unit_price === undefined ? 'unit price unavailable' : `Unit price ${money(Number(line.unit_price))}`;
+      rows.push({ label, value: `${quantity} · ${price}` });
+    });
+    const ledger = record.ledger || [];
+    if (!ledger.length) rows.push({ label: 'Prior billing', value: 'No entries in the retrieved PO ledger.' });
+    ledger.forEach((entry: any, index: number) => {
+      const label = `Prior invoice ${entry.invoice_number || index + 1} · line ${entry.line_no || '—'}`;
+      const quantity = entry.qty === undefined ? '' : `Qty ${entry.qty}`;
+      const billed = entry.amount === undefined ? '' : `Amount ${money(Number(entry.amount))}`;
+      rows.push({ label, value: [quantity, billed].filter(Boolean).join(' · ') || 'Ledger entry retrieved' });
+    });
+    return rows;
+  }
+  if (tool === 'calculate_invoice_arithmetic') {
+    (data.lines || []).forEach((line: any, index: number) => {
+      const label = `Line ${index + 1} · ${line.description || 'Invoice line'}`;
+      const calculation = line.calculated_amount === null || line.calculated_amount === undefined ? 'Calculated amount unavailable' : `Calculated ${money(Number(line.calculated_amount))}`;
+      const extracted = line.extracted_amount === null || line.extracted_amount === undefined ? 'Extracted amount unavailable' : `Extracted ${money(Number(line.extracted_amount))}`;
+      rows.push({ label, value: `${extracted} · ${calculation}` });
+    });
+    add('Taxable value', data.taxable_value);
+    amount('Component tax total', data.component_tax_total);
+    amount('Extracted total tax', data.extracted_total_tax);
+    amount('Calculated invoice total', data.calculated_total);
+    amount('Invoice total', data.invoice_total);
+    amount('Difference', data.total_difference);
+    return rows;
+  }
+  if (tool === 'search_invoice_history') {
+    const matches = data.matches || [];
+    if (!matches.length) return [{ label: 'Invoice history', value: data.reason || 'No matching invoice was found in the searched history.' }];
+    matches.forEach((match: any, index: number) => {
+      add(`Match ${index + 1}`, `${match.invoice_number || 'Invoice'} · ${humanRoot(match.match_type)} · ${match.reason || 'Match returned'}`);
+    });
+    return rows;
+  }
+  Object.entries(data).forEach(([key, value]) => {
+    if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) add(humanRoot(key), value);
+  });
+  return rows;
+}
+
+function investigationCodes(value: unknown, knownCodes: string[] = []): string[] {
+  const known = Array.from(new Set([
+    ...knownCodes,
+    'EXTRACTION_CONFIDENCE',
+    'VENDOR_MATCH',
+    'VENDOR_APPROVED',
+    'BANK_DETAILS',
+    'PO_FOUND',
+    'LINE_MATCH',
+    'TOTAL_ARITHMETIC',
+    'GST_CHECK',
+    'CUMULATIVE_PO',
+    'DUPLICATE_CHECK',
+  ])).sort((left, right) => right.length - left.length);
+  const splitConcatenated = (raw: string) => {
+    let remaining = raw.trim();
+    const parts: string[] = [];
+    while (remaining) {
+      const match = known.find(code => remaining.toUpperCase().startsWith(code.toUpperCase()));
+      if (!match) return [raw.trim()];
+      parts.push(match);
+      remaining = remaining.slice(match.length).replace(/^_+/, '');
+    }
+    return parts.length ? parts : [raw.trim()];
+  };
+  const entries = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
+  const codes = entries.flatMap((entry: unknown) => {
+    const raw = typeof entry === 'string'
+      ? entry
+      : entry && typeof entry === 'object'
+        ? String((entry as Record<string, unknown>).code || (entry as Record<string, unknown>).validation_code || '')
+        : '';
+    return raw.split(/[,\s;|]+/).flatMap(code => code.trim() ? splitConcatenated(code) : []);
+  });
+  return codes.filter((code, index) => codes.indexOf(code) === index);
+}
+
+function secondaryReasonText(reason: unknown): string {
+  const clean = (value: unknown) => {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    return /^(?:[-–—]+|n\/?a|none|null|undefined)$/i.test(text) ? '' : text;
+  };
+  if (typeof reason === 'string') return clean(reason);
+  if (!reason || typeof reason !== 'object') return '';
+  const item = reason as Record<string, unknown>;
+  const description = [item.description, item.message, item.reason, item.text]
+    .map(clean)
+    .find(Boolean);
+  return description || clean(typeof item.code === 'string' ? humanRoot(item.code) : '');
+}
+
+function investigationStatus(payload: any) {
+  const status = payload.outcome === 'completed'
+    ? payload.tool ? 'evidence_found' : 'evidence_available'
+    : payload.outcome === 'failed'
+      ? 'investigation_unavailable'
+      : payload.outcome === 'not_found'
+        ? 'no_records_found'
+        : payload.outcome === 'not_queried'
+          ? 'unresolved'
+          : payload.status === 'investigation_unavailable'
+            ? 'investigation_unavailable'
+            : payload.status === 'no_records_found'
+              ? 'no_records_found'
+              : payload.evidence_id || payload.resolved || payload.status === 'issue_identified'
+                ? 'evidence_found'
+                : 'unresolved';
+  const labels: Record<string, string> = {
+    evidence_found: 'Evidence found',
+    evidence_available: 'Evidence available',
+    no_records_found: 'No records found',
+    unresolved: 'Unresolved',
+    investigation_unavailable: 'Investigation unavailable',
+  };
+  return { status, label: labels[status] || labels.unresolved };
+}
+
+function usefulDetail(value: unknown) {
+  if (typeof value !== 'string') return false;
+  const text = value.trim().toLowerCase();
+  return Boolean(text) && text !== 'none' && text !== 'n/a' && !text.startsWith('the agent did not explain');
+}
+
+function investigationSummary(finding: string, uncertainty: string, impact: string) {
+  const toSentences = (value: string) => {
+    const text = value.trim().replace(/^(?:result|finding|uncertainty|impact|unresolved)\s*:\s*/i, '').replace(/\s+/g, ' ');
+    return (text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [])
+      .map(sentence => {
+        const cleaned = sentence.trim();
+        return /[.!?]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+      })
+      .filter(Boolean);
+  };
+  const keywords = (sentence: string) => new Set((sentence.toLowerCase().match(/[a-z0-9]+/g) || []).filter(word => word.length > 2
+    && !['the', 'and', 'for', 'with', 'from', 'this', 'that', 'was', 'were', 'are', 'is', 'not', 'has', 'have', 'had', 'its', 'into', 'because', 'before', 'after', 'until', 'could', 'would', 'should'].includes(word)));
+  const repeats = (candidate: string, reference: string) => {
+    const candidateWords = keywords(candidate);
+    const referenceWords = keywords(reference);
+    if (!candidateWords.size || !referenceWords.size) return false;
+    const overlap = Array.from(candidateWords).filter(word => referenceWords.has(word)).length;
+    return overlap / Math.min(candidateWords.size, referenceWords.size) >= 0.6;
+  };
+  const foundSentences = usefulDetail(finding) ? toSentences(finding) : [];
+  const found = foundSentences.length > 2
+    ? [foundSentences[0], `${foundSentences.slice(1).map(sentence => sentence.replace(/[.!?]+$/, '')).join('; ')}.`]
+    : foundSentences;
+  const uncertain = usefulDetail(uncertainty)
+    ? toSentences(uncertainty).filter(sentence => !found.some(existing => repeats(sentence, existing))).slice(0, 1)
+    : [];
+  const consequences = usefulDetail(impact) ? toSentences(impact).slice(0, 1) : [];
+  const summary = [...found];
+  if (summary.length < 2 && uncertain.length) summary.push(uncertain[0]);
+  if (consequences.length && !summary.some(sentence => sentence.toLowerCase() === consequences[0].toLowerCase())) {
+    if (summary.length === 3) summary.splice(1, 1);
+    summary.push(consequences[0]);
+  }
+  return summary.join(' ') || 'No evidence-backed investigation summary is available.';
+}
+
 export function InvestigationTrace({ events = [] }: { events: Event[] }) {
-  const steps = events.filter(event => event.type === 'agent_step');
+  const steps = events.filter(event => event.type === 'investigation_step');
+  const toolResults = events.filter(event => event.type === 'agent_step' && event.payload?.kind === 'tool_result');
+  const knownValidationCodes = events
+    .filter(event => event.type === 'check_result' && typeof event.payload?.code === 'string')
+    .map(event => String(event.payload.code));
   const skipped = events.find(event => event.type === 'investigation_skipped');
   if (skipped) { const reason = String(skipped.payload?.reason || 'Investigation skipped.'); const allPassed = reason.toLowerCase().includes('all checks passed'); return <div className="trace-empty"><Check size={16} /> {allPassed ? 'No investigation needed — all checks passed.' : reason}</div>; }
-  return <div className="investigation-trace"><div className="trace-caption">Execution trace · {events[0]?.run_id ? 'auditable run' : 'invoice'}</div>{steps.length ? steps.map((event, index) => {
+  const unavailable = events.find(event => event.type === 'investigation_unavailable');
+  if (!steps.length && unavailable) return <div className="trace-empty">Investigation could not be completed: {String(unavailable.payload?.reason || 'No verified investigation result is available.')}</div>;
+  return <div className="investigation-trace"><div className="trace-caption">Investigation evidence · chronological</div>{steps.length ? steps.map((event, index) => {
     const payload = event.payload;
-    const title = payload.kind === 'tool_call' ? `Retrieved ${String(payload.tool || 'record').replaceAll('_', ' ')}` : payload.kind === 'tool_result' ? `Checked ${String(payload.tool || 'record').replaceAll('_', ' ')}` : 'Generated recommendation';
-    const state = payload.kind === 'conclusion' ? 'Review required' : payload.kind === 'tool_result' ? 'Evidence found' : 'Completed';
-    return <div className="investigation-step" key={`${event.seq}-${index}`}><div className="step-index">{index + 1}</div><div className="step-body"><div className="step-heading"><strong>{title}</strong><span className="small muted">{state}</span></div>{payload.purpose && <div className="trace-purpose">{payload.purpose}</div>}<p>{payload.summary || payload.explanation || 'Investigation step completed.'}</p>{(payload.evidence_id || payload.evidence?.length) && <div className="chips"><span className="chip">{payload.evidence_id || payload.evidence[0].evidence_id}</span></div>}</div></div>;
-  }) : <div className="trace-empty">Investigation is still gathering evidence.</div>}</div>;
+    const resultEvent = toolResults.find(item => item.payload?.step_index === payload.step_index)?.payload;
+    const evidence = resultEvent?.result ?? payload.result ?? (resultEvent?.error || payload.error ? { error: resultEvent?.error || payload.error } : {});
+    const resultRows = investigationRows(payload.tool, evidence);
+    const { status, label } = investigationStatus(payload);
+    const technicalInput = payload.input ?? resultEvent?.input;
+    const codes = investigationCodes(payload.check_codes, knownValidationCodes);
+    const finding = typeof payload.finding === 'string' ? payload.finding.trim() : '';
+    const uncertaintyText = typeof payload.uncertainty === 'string' ? payload.uncertainty.trim() : '';
+    const impactText = typeof payload.impact === 'string' ? payload.impact.trim() : '';
+    const uncertainty = usefulDetail(uncertaintyText) && uncertaintyText !== finding;
+    const impact = usefulDetail(impactText) && impactText !== finding && impactText !== uncertaintyText;
+    const summary = investigationSummary(finding, uncertainty ? uncertaintyText : '', impact ? impactText : '');
+    return <article className="investigation-card" key={`${event.seq}-${index}`}>
+      <div className="investigation-card-main">
+        <span className="investigation-number">{String(index + 1).padStart(2, '0')}</span>
+        <div className="investigation-card-content">
+          <div className="investigation-card-heading"><strong>{payload.title || payload.question || 'Review validation exception'}</strong><span className={`investigation-status investigation-status--${status}`}>{label}</span></div>
+          <div className="investigation-source">{payload.source || 'Invoice records'}{payload.tool && <> · <code>{payload.tool}</code></>}{resultEvent?.reused && <span> · reused from invoice processing</span>}</div>
+          <div className="investigation-summary"><strong>Investigation Summary</strong><p>{summary}</p></div>
+          {codes.length > 0 && <div className="investigation-codes">{codes.map((code, codeIndex) => <span key={`${code}-${codeIndex}`}>{code}</span>)}</div>}
+          <details className="investigation-details">
+            <summary>View evidence <span aria-hidden="true">↓</span></summary>
+            <div className="investigation-detail-content">
+              <div><strong>Retrieved evidence</strong>{resultRows.length ? <dl className="investigation-fields">{resultRows.map((row, rowIndex) => <div key={`${row.label}-${rowIndex}`}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}</dl> : <p>{resultEvent?.error || 'No source evidence was returned.'}</p>}</div>
+              {payload.evidence_refs?.length > 0 && <div className="investigation-refs"><span>Evidence references</span>{payload.evidence_refs.map((ref: string) => <code key={ref}>{ref}</code>)}</div>}
+              <details className="investigation-raw">
+                <summary>Raw evidence and tool input</summary>
+                <div><strong>Input</strong><pre>{JSON.stringify(technicalInput ?? {}, null, 2)}</pre></div>
+                <div><strong>Output</strong><pre>{JSON.stringify(evidence, null, 2)}</pre></div>
+              </details>
+            </div>
+          </details>
+        </div>
+      </div>
+    </article>;
+  }) : <div className="trace-empty">{events.some(event => event.type === 'stage_started' && event.stage === 'investigate') ? 'Investigation is running; no source query has completed yet.' : 'No investigation events were recorded.'}</div>}</div>;
 }
 
 function quantities(run: Run) {
@@ -130,12 +363,20 @@ function poAmount(run: Run) { return (run.po?.lines || []).reduce((sum: number, 
 export function DecisionSummary({ run }: { run: Run }) {
   const quantitiesResult = quantities(run);
   const verdict = run.decision?.verdict;
-  return <div className="decision-card"><div className="decision-top"><div><div className="eyebrow">Final decision</div><h2>{verdictLabel(verdict)}</h2><p>{run.error || run.decision?.primary_reason || run.conclusion?.explanation || 'All checks passed.'}</p></div><VerdictBadge verdict={verdict} /></div><div className="decision-metrics"><div><span>{INVOICE_TOTAL_LABEL}</span><strong>{money(run.invoice?.total)}</strong></div><div><span>PO value</span><strong>{run.po ? money(poAmount(run)) : '—'}</strong></div><div><span>Overbilling</span><strong>{quantitiesResult.ordered && quantitiesResult.overrun > 0 ? `+${quantitiesResult.overrun.toFixed(1)}%` : '—'}</strong></div></div><div className="decision-rule"><span>Decision rule</span><strong>{humanRoot(run.decision?.deciding_rule)}</strong>{run.decision?.evidence_refs?.length > 0 && <><span>Evidence</span><strong className="mono">{run.decision.evidence_refs.join(' · ')}</strong></>}</div>{run.decision?.secondary_reasons?.length > 0 && <details className="secondary-reasons"><summary>Secondary exceptions ({run.decision.secondary_reasons.length})</summary><ul>{run.decision.secondary_reasons.map((reason: string) => <li key={reason}>{reason}</li>)}</ul></details>}</div>;
+  const secondaryReasons: string[] = (Array.isArray(run.decision?.secondary_reasons) ? run.decision.secondary_reasons : [])
+    .map(secondaryReasonText)
+    .filter((reason: string, index: number, all: string[]) => Boolean(reason) && all.indexOf(reason) === index);
+  return <div className="decision-card"><div className="decision-top"><div><div className="eyebrow">Final decision</div><h2>{verdictLabel(verdict)}</h2><p>{run.error || run.decision?.primary_reason || run.conclusion?.explanation || 'All checks passed.'}</p></div><VerdictBadge verdict={verdict} /></div><div className="decision-metrics"><div><span>{INVOICE_TOTAL_LABEL}</span><strong>{money(run.invoice?.total)}</strong></div><div><span>PO value</span><strong>{run.po ? money(poAmount(run)) : '—'}</strong></div><div><span>Overbilling</span><strong>{quantitiesResult.ordered && quantitiesResult.overrun > 0 ? `+${quantitiesResult.overrun.toFixed(1)}%` : '—'}</strong></div></div><div className="decision-rule"><span>Decision rule</span><strong>{humanRoot(run.decision?.deciding_rule)}</strong>{run.decision?.evidence_refs?.length > 0 && <><span>Evidence</span><strong className="mono">{run.decision.evidence_refs.join(' · ')}</strong></>}</div>{secondaryReasons.length > 0 && <details className="secondary-reasons"><summary>Secondary exceptions ({secondaryReasons.length})</summary><ul>{secondaryReasons.map((reason: string, index: number) => <li key={`${reason}-${index}`}>{reason}</li>)}</ul></details>}</div>;
 }
 
 export function ActionDraft({ action }: { action: any }) {
   const [copied, setCopied] = useState(false); const body = action?.body || 'No action generated yet.';
-  return <div><div className="action-heading"><strong>{action?.title || 'Recommended next action'}</strong><span className="small muted">Human approval required</span></div><div className="action-body">{body}</div><div className="action-buttons"><button className="button" onClick={() => { navigator.clipboard?.writeText(body); setCopied(true); }}><Copy size={15} />{copied ? 'Copied' : 'Copy'}</button><a className="button" href={`mailto:?subject=${encodeURIComponent(action?.title || 'ResolveAI invoice action')}&body=${encodeURIComponent(body)}`}><Mail size={15} /> Open in email</a></div></div>;
+  const hasTitle = typeof action?.title === 'string' && Boolean(action.title.trim());
+  return <div><div className="action-heading"><strong>{hasTitle ? action.title : 'Recommended next action'}</strong><span className="small muted">Human approval required</span></div>{hasTitle ? <details className="action-context"><summary>Why this action?</summary><div className="action-body">{body}</div></details> : <div className="action-body">{body}</div>}<div className="action-buttons"><button className="button" onClick={() => { navigator.clipboard?.writeText(body); setCopied(true); }}><Copy size={15} />{copied ? 'Copied' : 'Copy'}</button><a className="button" href={`mailto:?subject=${encodeURIComponent(action?.title || 'ResolveAI invoice action')}&body=${encodeURIComponent(body)}`}><Mail size={15} /> Open in email</a></div></div>;
+}
+
+export function ApiErrorNotice({ message }: { message: string }) {
+  return <div className="error-card" role="alert"><div><strong>Backend unavailable</strong><p>{message}</p></div></div>;
 }
 
 function InvoiceViewer({ run }: { run: Run }) {
@@ -170,4 +411,18 @@ export function CounterfactualSheet({ run, onClose }: { run: Run; onClose: () =>
 
 export function RunsTable({ runs }: { runs: Run[] }) { return <div className="table-wrap"><table><thead><tr><th>Invoice no.</th><th>Vendor</th><th className="amount">Amount</th><th>Verdict</th><th>Root cause</th><th>Status</th></tr></thead><tbody>{runs.map(run => <tr key={run.id}><td><a className="mono" href={`/runs/${run.id}`}>{run.invoice?.invoice_number || 'Uploaded invoice'}</a></td><td>{run.invoice?.vendor_name || 'Extraction failed'}</td><td className="amount">{money(run.invoice?.total)}</td><td><VerdictBadge verdict={run.decision?.verdict} /></td><td>{humanRoot(run.decision?.root_cause || run.conclusion?.root_cause)}</td><td className="muted">{run.status}</td></tr>)}</tbody></table></div>; }
 export function KpiRow({ stats, runs }: { stats: any; runs: Run[] }) { const total = stats?.invoices_processed || runs.length; const approved = (stats?.verdict_mix?.APPROVE || 0) + (stats?.verdict_mix?.APPROVE_WITH_NOTE || 0); return <div className="kpis"><div className="kpi"><span className="muted small">Invoices processed</span><strong>{total}</strong></div><div className="kpi"><span className="muted small">Auto-approved</span><strong>{total ? Math.round(approved / total * 100) : 0}%</strong></div><div className="kpi"><span className="muted small">Exceptions investigated</span><strong>{stats?.exceptions_investigated || 0}</strong></div><div className="kpi"><span className="muted small">Avg processing time</span><strong>~1s</strong></div></div>; }
-export function ServerWakeBanner() { const [slow, setSlow] = useState(false); useEffect(() => { const timer = setTimeout(() => setSlow(true), 1500); fetch(`${API}/api/health`).finally(() => clearTimeout(timer)); return () => clearTimeout(timer); }, []); return slow ? <div className="small muted container" style={{ padding: '8px 0' }}>Starting the processing server…</div> : null; }
+export function ServerWakeBanner() {
+  const [slow, setSlow] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => { if (active) setSlow(true); }, 1500);
+    fetch(`${API}/api/health`)
+      .then(response => { if (!response.ok) throw new Error(`Health check failed: ${response.status}`); })
+      .catch(caught => { if (active) setError(apiErrorMessage(caught)); })
+      .finally(() => clearTimeout(timer));
+    return () => { active = false; clearTimeout(timer); };
+  }, []);
+  if (error) return <div className="container" style={{ paddingTop: 12 }}><ApiErrorNotice message={error} /></div>;
+  return slow ? <div className="small muted container" style={{ padding: '8px 0' }}>Starting the processing server…</div> : null;
+}
