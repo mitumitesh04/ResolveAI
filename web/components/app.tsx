@@ -268,7 +268,7 @@ function usefulDetail(value: unknown) {
 function investigationSummary(finding: string, uncertainty: string, impact: string) {
   const toSentences = (value: string) => {
     const text = value.trim().replace(/^(?:result|finding|uncertainty|impact|unresolved)\s*:\s*/i, '').replace(/\s+/g, ' ');
-    return (text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [])
+    return text.split(/(?<=[.!?])\s+(?=[A-Z0-9"'“(])/g)
       .map(sentence => {
         const cleaned = sentence.trim();
         return /[.!?]$/.test(cleaned) ? cleaned : `${cleaned}.`;
@@ -284,19 +284,17 @@ function investigationSummary(finding: string, uncertainty: string, impact: stri
     const overlap = Array.from(candidateWords).filter(word => referenceWords.has(word)).length;
     return overlap / Math.min(candidateWords.size, referenceWords.size) >= 0.6;
   };
-  const foundSentences = usefulDetail(finding) ? toSentences(finding) : [];
-  const found = foundSentences.length > 2
-    ? [foundSentences[0], `${foundSentences.slice(1).map(sentence => sentence.replace(/[.!?]+$/, '')).join('; ')}.`]
-    : foundSentences;
+  const found = usefulDetail(finding) ? toSentences(finding) : [];
   const uncertain = usefulDetail(uncertainty)
-    ? toSentences(uncertainty).filter(sentence => !found.some(existing => repeats(sentence, existing))).slice(0, 1)
+    ? toSentences(uncertainty).filter(sentence => !found.some(existing => repeats(sentence, existing)))
     : [];
-  const consequences = usefulDetail(impact) ? toSentences(impact).slice(0, 1) : [];
+  const consequences = usefulDetail(impact) ? toSentences(impact) : [];
   const summary = [...found];
-  if (summary.length < 2 && uncertain.length) summary.push(uncertain[0]);
-  if (consequences.length && !summary.some(sentence => sentence.toLowerCase() === consequences[0].toLowerCase())) {
-    if (summary.length === 3) summary.splice(1, 1);
-    summary.push(consequences[0]);
+  for (const sentence of uncertain) {
+    if (!summary.some(existing => repeats(sentence, existing))) summary.push(sentence);
+  }
+  for (const sentence of consequences) {
+    if (!summary.some(existing => repeats(sentence, existing))) summary.push(sentence);
   }
   return summary.join(' ') || 'No evidence-backed investigation summary is available.';
 }

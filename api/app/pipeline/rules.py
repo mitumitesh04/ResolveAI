@@ -4,6 +4,8 @@ import re
 
 from app.schemas import CheckResult, ExtractedInvoice, Policy
 
+LINE_MATCH_SIMILARITY_THRESHOLD = 0.35
+
 
 def _check(code, status, message, expected=None, actual=None, refs=None):
     return CheckResult(code=code, status=status, message=message, expected=expected, actual=actual, evidence_refs=refs or [])
@@ -18,15 +20,29 @@ def _line_number(line: dict, index: int) -> int:
 
 
 def _match_po_line(invoice_line, po_lines, used=None):
+    if not invoice_line.description:
+        return None, None, 0.0, True, False
+    invoice_tokens = set(re.findall(r"[a-z0-9]+", invoice_line.description.casefold()))
+    if not invoice_tokens:
+        return None, None, 0.0, True, False
     used = used or set()
     candidates = [(index, item) for index, item in enumerate(po_lines) if index not in used]
     if not candidates:
         candidates = list(enumerate(po_lines))
-    invoice_tokens = set((invoice_line.description or "").lower().split())
-    scored = [(index, item, len(set(item.get("description", "").lower().split()) & invoice_tokens)) for index, item in candidates]
+    if not candidates:
+        return None, None, 0.0, False, True
+
+    scored = []
+    for index, item in candidates:
+        po_tokens = set(re.findall(r"[a-z0-9]+", str(item.get("description") or "").casefold()))
+        union = invoice_tokens | po_tokens
+        similarity = len(invoice_tokens & po_tokens) / len(union) if union else 0.0
+        scored.append((index, item, similarity))
     best_score = max(score for _, _, score in scored)
     best = [(index, item) for index, item, score in scored if score == best_score]
-    return best[0][0], best[0][1], best_score, best_score == 0 or len(best) > 1
+    if best_score < LINE_MATCH_SIMILARITY_THRESHOLD:
+        return None, None, best_score, False, True
+    return best[0][0], best[0][1], best_score, len(best) > 1, False
 
 
 def _masked_account(value):
@@ -142,14 +158,27 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         line_message = "Line matching was not evaluated because no purchase order is available."
     else:
         line_fail = False
+        matched_line_fail = False
         line_warn = False
         tolerance_missing = False
         inclusive_variance = False
         used_lines = set()
         ambiguous = False
-        for line in invoice.lines:
-            po_index, po_line, score, is_ambiguous = _match_po_line(line, po["lines"], used_lines)
-            used_lines.add(po_index)
+        unmatched_invoice_lines = []
+        for line_index, line in enumerate(invoice.lines, 1):
+            po_index, po_line, score, is_ambiguous, is_unmatched = _match_po_line(line, po["lines"], used_lines)
+            if is_unmatched:
+                amount = line.amount if line.amount is not None else (line.qty * line.unit_price if line.qty is not None and line.unit_price is not None else None)
+                unmatched_invoice_lines.append({
+                    "line_no": line_index,
+                    "description": line.description or "[description not extracted]",
+                    "amount": amount,
+                    "similarity": round(score, 4),
+                })
+                line_fail = True
+                continue
+            if po_index is not None:
+                used_lines.add(po_index)
             if is_ambiguous or line.qty is None or line.unit_price is None or not line.description:
                 ambiguous = True
                 continue
@@ -157,17 +186,37 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
             inclusive_price = invoice.tax_inclusive_flag and isclose(line.unit_price, po_line["unit_price"] * 1.18, abs_tol=1)
             if line.qty > po_line["qty"]:
                 line_fail = True
+                matched_line_fail = True
             elif not inclusive_price and policy.line_price_tolerance_pct is None and variance > 0:
                 line_warn = True
                 tolerance_missing = True
             elif variance > (policy.line_price_tolerance_pct or 0) and not inclusive_price:
                 line_fail = True
+                matched_line_fail = True
             elif inclusive_price or variance > 0:
                 line_warn = True
                 inclusive_variance = inclusive_variance or bool(inclusive_price)
         line_status = "fail" if line_fail else ("needs_review" if line_warn or ambiguous else "pass")
-        line_message = "One or more invoice lines exceed the configured price tolerance." if line_fail else ("One or more invoice lines could not be confidently mapped to an individual PO line; manual verification is required." if ambiguous else ("A line-price variance was found, but no tolerance is configured; manual approval is required." if tolerance_missing else ("Tax-inclusive line pricing requires review against the tax presentation." if inclusive_variance else (f"Invoice lines match within the configured {policy.line_price_tolerance_pct:g}% price tolerance." if policy.line_price_tolerance_pct is not None else "Invoice lines match the PO exactly."))))
-    checks.append(_check("LINE_MATCH", line_status, line_message, expected={"line_price_tolerance_pct": policy.line_price_tolerance_pct, "mapping": "description overlap; ambiguous matches require review"} if po else None, refs=["EV-PO-01"] if line_status == "needs_review" else []))
+        if unmatched_invoice_lines:
+            details = "; ".join(
+                f"line {item['line_no']} '{item['description']}' (amount {item['amount']:,.2f})"
+                if item["amount"] is not None else
+                f"line {item['line_no']} '{item['description']}' (amount not extracted)"
+                for item in unmatched_invoice_lines
+            )
+            line_message = f"Unmatched/extra invoice line(s) do not appear on the PO: {details}."
+            if matched_line_fail:
+                line_message += " Other matched invoice lines also exceed the configured price or quantity limits."
+        else:
+            line_message = "One or more invoice lines exceed the configured price tolerance." if line_fail else ("One or more invoice lines could not be confidently mapped to an individual PO line; manual verification is required." if ambiguous else ("A line-price variance was found, but no tolerance is configured; manual approval is required." if tolerance_missing else ("Tax-inclusive line pricing requires review against the tax presentation." if inclusive_variance else (f"Invoice lines match within the configured {policy.line_price_tolerance_pct:g}% price tolerance." if policy.line_price_tolerance_pct is not None else "Invoice lines match the PO exactly."))))
+    checks.append(_check(
+        "LINE_MATCH",
+        line_status,
+        line_message,
+        expected={"line_price_tolerance_pct": policy.line_price_tolerance_pct, "description_similarity_threshold": LINE_MATCH_SIMILARITY_THRESHOLD} if po else None,
+        actual={"unmatched_invoice_lines": unmatched_invoice_lines} if po else None,
+        refs=["EV-PO-01"] if line_status in ("fail", "needs_review") else [],
+    ))
 
     missing_arithmetic = []
     if invoice.total is None: missing_arithmetic.append("total")
@@ -237,10 +286,13 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         used_lines = set()
         current_by_line = {}
         for line in invoice.lines:
-            po_index, po_line, _, is_ambiguous = _match_po_line(line, po["lines"], used_lines)
-            used_lines.add(po_index)
-            line_no = _line_number(po_line, po_index)
-            if not is_ambiguous and line.qty is not None:
+            po_index, po_line, _, is_ambiguous, is_unmatched = _match_po_line(line, po["lines"], used_lines)
+            if is_unmatched:
+                continue
+            if po_index is not None:
+                used_lines.add(po_index)
+            if not is_ambiguous and line.qty is not None and po_line is not None and po_index is not None:
+                line_no = _line_number(po_line, po_index)
                 current_by_line[line_no] = current_by_line.get(line_no, 0) + line.qty
         cumulative_lines = []
         for po_index, po_line in enumerate(po["lines"]):
@@ -254,7 +306,12 @@ def run_checks(invoice: ExtractedInvoice, vendor: dict | None, po: dict | None, 
         billed = sum(item["cumulative"] for item in cumulative_lines) if cumulative_lines else ledger_qty
         configured_overrun = policy.cumulative_overrun_tolerance_pct or 0
         limit = ordered * (1 + configured_overrun / 100)
-        uncertain_mapping = any(line.qty is None or not line.description or _match_po_line(line, po["lines"], set())[3] for line in invoice.lines)
+        uncertain_mapping = False
+        for line in invoice.lines:
+            _, _, _, is_ambiguous, is_unmatched = _match_po_line(line, po["lines"])
+            if line.qty is None or not line.description or is_ambiguous or is_unmatched:
+                uncertain_mapping = True
+                break
         tolerance_missing = policy.cumulative_overrun_tolerance_pct is None and any(item["cumulative"] > item["ordered"] for item in cumulative_lines)
         status = "needs_review" if uncertain_mapping or tolerance_missing else ("pass" if cumulative_lines and all(item["within_limit"] for item in cumulative_lines) and billed <= limit else "fail")
         detail = "; ".join(f"line {item['line_no']}: {item['previous']:,.0f} prior + {item['current']:,.0f} current = {item['cumulative']:,.0f}/{item['ordered']:,.0f}" for item in cumulative_lines)

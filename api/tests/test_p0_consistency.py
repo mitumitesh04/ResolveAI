@@ -161,6 +161,57 @@ def test_same_vendor_similar_invoice_is_a_potential_duplicate(isolated_database)
     assert duplicate_history_for(invoice)["match_type"] == "potential"
 
 
+@pytest.mark.parametrize(
+    ("invoice_description", "po_description"),
+    [
+        ("Unapproved handling/service fee", "Office chair"),
+        ("Service fee", "Office chair service"),
+    ],
+)
+def test_unmatched_and_low_similarity_invoice_lines_are_reported_as_extra(invoice_description, po_description):
+    invoice = matching_invoice().model_copy(update={
+        "lines": [
+            Line(description="Office chair", qty=3, unit_price=100, amount=300),
+            Line(description=invoice_description, qty=1, unit_price=75, amount=75),
+        ],
+    })
+    po = {"po_number": "PO-TEST-01", "lines": [{"description": po_description, "qty": 10, "unit_price": 100}]}
+
+    check = next(check for check in run_checks(invoice, None, po) if check.code == "LINE_MATCH")
+
+    assert check.status == "fail"
+    assert "line 2" in check.message
+    assert invoice_description in check.message
+    assert "75.00" in check.message
+    assert check.actual["unmatched_invoice_lines"] == [{
+        "line_no": 2,
+        "description": invoice_description,
+        "amount": 75,
+        "similarity": 0.0 if invoice_description.startswith("Unapproved") else 0.25,
+    }]
+    assert "EV-PO-01" in check.evidence_refs
+
+
+def test_similar_description_tie_remains_ambiguous_not_unmatched():
+    invoice = matching_invoice().model_copy(update={
+        "lines": [Line(description="Office chair", qty=3, unit_price=100, amount=300)],
+    })
+    po = {
+        "po_number": "PO-TEST-01",
+        "lines": [
+            {"description": "Office chair model A", "qty": 10, "unit_price": 100},
+            {"description": "Office chair model B", "qty": 10, "unit_price": 100},
+        ],
+    }
+
+    check = next(check for check in run_checks(invoice, None, po) if check.code == "LINE_MATCH")
+
+    assert check.status == "needs_review"
+    assert "confidently mapped" in check.message
+    assert "Unmatched" not in check.message
+    assert check.actual["unmatched_invoice_lines"] == []
+
+
 def test_action_title_recommends_specific_duplicate_and_vendor_follow_up():
     cases = [
         (
